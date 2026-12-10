@@ -36,7 +36,7 @@ Ground rules for every item:
   helper that doubles `"`.
   Accept: `_cache_metadata"; DROP TABLE "x"; --` returns the "not found" JSON
   and drops nothing.
-- [ ] **S3 — Unbounded zip extraction in `load_geodata`** (`tools/geospatial.py`).
+- [x] done — **S3 — Unbounded zip extraction in `load_geodata`** (`tools/geospatial.py`).
   Fix: before extracting, sum `ZipInfo.file_size` and refuse above a cap tied
   to `MAX_DOWNLOAD_BYTES` (and a sane member-count cap). Keep the existing
   path-traversal check.

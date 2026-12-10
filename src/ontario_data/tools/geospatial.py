@@ -35,11 +35,16 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import zipfile
+
 from fastmcp import Context
 
 from ontario_data.server import READONLY, mcp
 from ontario_data.formatting import format_records, md_response
 from ontario_data.utils import (
+    MAX_DOWNLOAD_BYTES,
+    DownloadTooLargeError,
     fetch_bounded,
     SpatialExtensionError,
     get_lifespan_state,
@@ -53,6 +58,51 @@ from ontario_data.utils import (
     require_cached,
     resolve_resource_portal,
 )
+
+# Caps for zipped shapefiles. The download itself is already limited to
+# MAX_DOWNLOAD_BYTES by fetch_bounded, but a small archive can declare (and
+# inflate to) far more than that. Shapefile components compress a few times
+# over at most, so 4x the download cap leaves room for every legitimate
+# archive while still bounding disk use. A shapefile bundle is a handful of
+# files; 1,000 members is far beyond any real one.
+MAX_ZIP_EXTRACTED_BYTES = 4 * MAX_DOWNLOAD_BYTES
+MAX_ZIP_MEMBERS = 1000
+
+
+def _extract_zip_safely(
+    content: bytes,
+    dest_dir: str,
+    *,
+    max_bytes: int | None = None,
+    max_members: int | None = None,
+) -> None:
+    """Extract a zip archive into dest_dir, refusing unsafe archives.
+
+    Checked before anything is written: the member count, the total
+    uncompressed size the archive declares (zipfile never writes more than
+    the declared size of a member), and that no member escapes dest_dir.
+    """
+    max_bytes = MAX_ZIP_EXTRACTED_BYTES if max_bytes is None else max_bytes
+    max_members = MAX_ZIP_MEMBERS if max_members is None else max_members
+    root = os.path.realpath(dest_dir)
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        infos = zf.infolist()
+        if len(infos) > max_members:
+            raise DownloadTooLargeError(
+                f"Zip archive has {len(infos):,} entries, over the {max_members:,} entry limit."
+            )
+        total = sum(info.file_size for info in infos)
+        if total > max_bytes:
+            raise DownloadTooLargeError(
+                f"Zip archive would extract to {total / 1e6:.0f} MB, over the "
+                f"{max_bytes / 1e6:.0f} MB cap "
+                f"(set ONTARIO_DATA_MAX_DOWNLOAD_MB to raise it)."
+            )
+        for info in infos:
+            dest = os.path.realpath(os.path.join(root, info.filename))
+            if not dest.startswith(root + os.sep) and dest != root:
+                raise ValueError(f"Zip entry '{info.filename}' would extract outside target directory")
+        zf.extractall(root)
 
 
 @mcp.tool(annotations=READONLY)
@@ -110,16 +160,9 @@ async def load_geodata(
     elif fmt == "KML":
         gdf = gpd.read_file(io.BytesIO(content), driver="KML")
     elif fmt == "ZIP" or (fmt == "SHP" and content[:4] == b"PK\x03\x04"):
-        import os
         import tempfile
-        import zipfile
         with tempfile.TemporaryDirectory() as tmpdir:
-            with zipfile.ZipFile(io.BytesIO(content)) as zf:
-                for member in zf.namelist():
-                    dest = os.path.realpath(os.path.join(tmpdir, member))
-                    if not dest.startswith(os.path.realpath(tmpdir) + os.sep) and dest != os.path.realpath(tmpdir):
-                        raise ValueError(f"Zip entry '{member}' would extract outside target directory")
-                zf.extractall(tmpdir)
+            _extract_zip_safely(content, tmpdir)
             gdf = gpd.read_file(tmpdir)
     else:
         raise ValueError(f"Unsupported geospatial format: {fmt}")
