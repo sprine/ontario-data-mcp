@@ -242,6 +242,29 @@ class TestSearchDatasetsFanOut:
         result = await search_datasets(query="test", portal="ontario", ctx=ctx)
         assert "ontario:ds1" in result
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kwargs", [{}, {"query": ""}, {"query": "   "}, {"q": " "}, {"organization": "health"}])
+    async def test_empty_query_returns_friendly_message(self, make_portal_context, kwargs):
+        """B2: this used to raise TypeError (positional arg to md_response)."""
+        from ontario_data.tools.discovery import search_datasets
+
+        ontario_ckan = AsyncMock()
+        ctx = make_portal_context(portal_clients={"ontario": ontario_ckan})
+        result = await search_datasets(ctx=ctx, **kwargs)
+        assert isinstance(result, str)
+        assert "provide a search query" in result
+        ontario_ckan.package_search.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_q_alias_still_searches(self, make_portal_context):
+        from ontario_data.tools.discovery import search_datasets
+
+        ontario_ckan = AsyncMock()
+        ontario_ckan.package_search.return_value = {"count": 0, "results": []}
+        ctx = make_portal_context(portal_clients={"ontario": ontario_ckan})
+        await search_datasets(q="transit", portal="ontario", ctx=ctx)
+        assert ontario_ckan.package_search.call_args.kwargs["query"] == "transit"
+
 
 class TestListPortals:
     @pytest.mark.asyncio

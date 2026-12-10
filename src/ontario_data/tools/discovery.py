@@ -75,7 +75,12 @@ async def search_datasets(
     # Accept 'q' as an alias for 'query' — models sometimes guess the short name.
     query = query or q or ""
     if not query.strip():
-        return md_response("⚠️ Please provide a search query.", is_error=True)
+        return (
+            "Please provide a search query, e.g. "
+            'search_datasets(query="housing prices"). '
+            "Filters (organization, resource_format, update_frequency) narrow a query; "
+            "they do not replace it."
+        )
     configs = get_lifespan_state(ctx)["portal_configs"]
     filters = {}
     if organization:

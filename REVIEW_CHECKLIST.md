@@ -47,7 +47,7 @@ Ground rules for every item:
 - [x] done — **B1 — `check_freshness` crashes on timezone-less timestamps**
   (`tools/quality.py`). Treat naive timestamps as UTC. Also normalise the
   frequency lookup the same way `compute_expires_at` does (lower/strip).
-- [ ] **B2 — `search_datasets` with an empty query crashes**
+- [x] done — **B2 — `search_datasets` with an empty query crashes**
   (`tools/discovery.py`): `md_response("…", is_error=True)` passes a positional
   argument to a kwargs-only function. Return a plain friendly message.
 - [ ] **B3 — `get_resource_schema` on an ArcGIS ID crashes** (`tools/metadata.py`):
