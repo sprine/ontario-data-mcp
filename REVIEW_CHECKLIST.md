@@ -17,7 +17,7 @@ Ground rules for every item:
 
 ## Phase 1 — Security and crashing tools
 
-- [ ] **S1 — `query_cached` validator bypass** (`cache.py` `_validate_sql`).
+- [x] done — **S1 — `query_cached` validator bypass** (`cache.py` `_validate_sql`).
   Comment stripping happens on a copy while the original SQL executes, so
   `SELECT '/*'; DROP TABLE "t"; SELECT '*/'` runs three statements. Also
   `EXPLAIN ANALYZE DELETE …` and `WITH … INSERT/UPDATE/DELETE` mutate data.

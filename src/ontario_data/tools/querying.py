@@ -43,7 +43,7 @@ from fastmcp.tools.tool import ToolResult
 
 logger = logging.getLogger("ontario_data.querying")
 
-from ontario_data.cache import InvalidQueryError
+from ontario_data.cache import InvalidQueryError, strip_trailing_semicolons
 from ontario_data.formatting import format_records
 from ontario_data.server import READONLY, mcp
 from ontario_data.utils import (
@@ -266,7 +266,9 @@ async def query_cached(
         truncated_total = None
         if len(results) > MAX_QUERY_ROWS:
             try:
-                count_row = cache.execute_sql(f"SELECT COUNT(*) FROM ({sql})")
+                # Newlines keep a trailing "-- comment" from swallowing the ")".
+                inner = strip_trailing_semicolons(sql)
+                count_row = cache.execute_sql(f"SELECT COUNT(*) FROM (\n{inner}\n)")
                 truncated_total = count_row[0][0]
             except Exception:
                 truncated_total = len(results)

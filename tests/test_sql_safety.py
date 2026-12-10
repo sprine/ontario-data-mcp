@@ -129,3 +129,129 @@ class TestCacheManagerQuerySafety:
         with pytest.raises(InvalidQueryError):
             cache.query("SELECT 1; DROP TABLE _cache_metadata")
 
+
+
+@pytest.fixture
+def cache_with_table(tmp_path):
+    cache = CacheManager(db_path=str(tmp_path / "test.duckdb"))
+    cache.initialize()
+    cache.execute_sql('CREATE TABLE "t" AS SELECT * FROM (VALUES (\'a\', 1), (\'b\', 2)) v(k, n)')
+    return cache
+
+
+def _row_count(cache) -> int:
+    return cache.execute_sql('SELECT COUNT(*) FROM "t"')[0][0]
+
+
+class TestValidatorBypasses:
+    """The validator must judge the SQL DuckDB will actually run (review item S1)."""
+
+    def test_comment_marker_in_string_cannot_hide_statements(self, cache_with_table):
+        # The old regex treated '/*' ... '*/' as a comment and never saw the DROP.
+        with pytest.raises(InvalidQueryError, match="semicolons"):
+            cache_with_table.query("""SELECT '/*'; DROP TABLE "t"; SELECT '*/'""")
+        assert _row_count(cache_with_table) == 2
+
+    def test_explain_analyze_delete_rejected(self, cache_with_table):
+        with pytest.raises(InvalidQueryError, match="read-only"):
+            cache_with_table.query('EXPLAIN ANALYZE DELETE FROM "t"')
+        assert _row_count(cache_with_table) == 2
+
+    @pytest.mark.parametrize("sql", [
+        'EXPLAIN (ANALYZE) DELETE FROM "t"',
+        'EXPLAIN (ANALYZE false) DELETE FROM "t"',  # DuckDB still executes it
+        'EXPLAIN (FORMAT json, ANALYZE) DELETE FROM "t"',
+        'EXPLAIN /* c */ ANALYZE -- c\n DELETE FROM "t"',
+        'explain analyze UPDATE "t" SET n = 0',
+        'EXPLAIN ANALYZE CREATE TABLE zz (i INT)',
+        'EXPLAIN ANALYZE WITH c AS (SELECT 1) DELETE FROM "t"',
+    ])
+    def test_explain_analyze_variants_rejected(self, cache_with_table, sql):
+        with pytest.raises(InvalidQueryError, match="read-only"):
+            cache_with_table.query(sql)
+        assert _row_count(cache_with_table) == 2
+        assert cache_with_table.execute_sql("SELECT n FROM t WHERE k = 'a'")[0][0] == 1
+
+    @pytest.mark.parametrize("sql", [
+        'WITH c AS (SELECT 1) DELETE FROM "t"',
+        'WITH c AS (SELECT 1 AS n) UPDATE "t" SET n = 0',
+        'WITH c AS (SELECT \'z\' AS k, 9 AS n) INSERT INTO "t" SELECT * FROM c',
+    ])
+    def test_cte_followed_by_mutation_rejected(self, cache_with_table, sql):
+        with pytest.raises(InvalidQueryError, match="read-only"):
+            cache_with_table.query(sql)
+        assert cache_with_table.execute_sql('SELECT k, n FROM "t" ORDER BY k') == [("a", 1), ("b", 2)]
+
+    @pytest.mark.parametrize("sql", [
+        "PRAGMA memory_limit='1GB'",
+        "PRAGMA enable_profiling",
+        "SET memory_limit='1GB'",
+        "CHECKPOINT",
+        "CALL pragma_table_info('t')",
+        'COPY "t" TO \'out.csv\'',
+        "ATTACH 'other.db'",
+        'CREATE TABLE z AS PIVOT "t" ON k USING sum(n)',
+        "",
+        "-- only a comment",
+    ])
+    def test_non_query_statements_rejected(self, sql):
+        with pytest.raises(InvalidQueryError, match="read-only"):
+            _validate_sql(sql)
+
+    def test_explain_analyze_select_allowed(self, cache_with_table):
+        rows = cache_with_table.query('EXPLAIN ANALYZE SELECT * FROM "t"')
+        assert rows
+        rows = cache_with_table.query('EXPLAIN (ANALYZE, FORMAT json) SELECT * FROM "t"')
+        assert rows
+
+    def test_plain_explain_of_mutation_does_not_execute(self, cache_with_table):
+        # Plain EXPLAIN only plans; it is allowed and must not change data.
+        cache_with_table.query('EXPLAIN DELETE FROM "t"')
+        assert _row_count(cache_with_table) == 2
+
+    def test_column_named_analyze_is_not_a_false_positive(self):
+        _validate_sql("EXPLAIN SELECT 1 AS analyze")
+
+
+class TestSupportedQueryForms:
+    """Everything the tools and docs advertise must still pass and run."""
+
+    @pytest.mark.parametrize("sql", [
+        'SELECT * FROM "t"',
+        'SELECT * FROM "t";',
+        'SELECT * FROM "t" ; -- trailing comment',
+        "SELECT k FROM t WHERE k = 'a;b'",
+        "SELECT k FROM t WHERE k = 'it''s; fine' OR k = $$x;y$$",
+        '/* leading */ SELECT 1 -- trailing',
+        'WITH c AS (SELECT * FROM "t") SELECT count(*) FROM c',
+        'FROM "t" SELECT k',
+        'DESCRIBE "t"',
+        'DESCRIBE SELECT * FROM "t"',
+        "SHOW TABLES",
+        'SUMMARIZE "t"',
+        'SUMMARIZE SELECT * FROM "t"',
+        "PRAGMA table_info('t')",
+        "PRAGMA database_size",
+        'EXPLAIN SELECT * FROM "t"',
+        'SELECT * RENAME (k AS key) FROM "t"',
+        # PIVOT/UNPIVOT are recommended by the ontario://guides/duckdb-sql resource.
+        'PIVOT "t" ON k USING sum(n)',
+        'SELECT * FROM (PIVOT "t" ON k USING sum(n))',
+        'WITH p AS (PIVOT "t" ON k USING sum(n)) SELECT * FROM p',
+        'PIVOT "t" ON k IN (\'a\', \'b\') USING sum(n)',
+        'UNPIVOT (SELECT 1 AS a, 2 AS b) ON a, b',
+        'EXPLAIN ANALYZE PIVOT "t" ON k USING sum(n)',
+    ])
+    def test_runs(self, cache_with_table, sql):
+        _validate_sql(sql)
+        cache_with_table.query(sql)
+        assert _row_count(cache_with_table) == 2
+
+    def test_semicolon_inside_string_returns_value(self, cache_with_table):
+        assert cache_with_table.query("SELECT 'a;b' AS v;") == [{"v": "a;b"}]
+
+    def test_syntax_error_is_reported_by_duckdb(self):
+        import duckdb
+
+        with pytest.raises(duckdb.ParserException):
+            _validate_sql("SELEC 1")

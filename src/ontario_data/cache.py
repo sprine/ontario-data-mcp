@@ -19,19 +19,28 @@ logger = logging.getLogger("ontario_data.cache")
 # Memory ceiling for user-supplied SQL (DuckDB size string, e.g. "2GB").
 _QUERY_MEMORY_LIMIT = os.environ.get("ONTARIO_DATA_QUERY_MEMORY_LIMIT", "2GB")
 
-# SQL statements allowed for user queries
-_ALLOWED_PREFIXES = ("select", "with", "explain", "describe", "show", "pragma", "summarize")
-
 
 class InvalidQueryError(Exception):
     """Raised for invalid or unsafe SQL queries."""
     pass
 
 
+# Statement types user SQL may have. DuckDB's parser reports DESCRIBE, SHOW,
+# SUMMARIZE and the read-only PRAGMA table functions (table_info,
+# database_size, ...) as SELECT; a PRAGMA that changes a setting is SET or
+# PRAGMA and is refused.
+_READ_ONLY_TYPES = (duckdb.StatementType.SELECT, duckdb.StatementType.EXPLAIN)
+
+_WORD_RE = re.compile(r"\w+")
+_ANALYZE_WORDS = ("analyze", "analyse")
+
+
 def _has_semicolons_outside_strings(sql: str) -> bool:
-    """Defense against statement-stacking injection (e.g. 'SELECT 1; DROP TABLE').
+    """Report whether *sql* has a semicolon outside a single-quoted string.
 
     Uses SQL-standard '' (doubled single-quote) escaping, NOT backslash escaping.
+    It does not understand comments, so _validate_sql() no longer relies on it:
+    statement boundaries there come from DuckDB's own tokenizer.
     """
     in_string = False
     i = 0
@@ -51,30 +60,133 @@ def _has_semicolons_outside_strings(sql: str) -> bool:
     return False
 
 
-def _validate_sql(sql: str) -> None:
-    """Validate that SQL is read-only and safe.
+def _tokens(sql: str) -> list[tuple[int, str]]:
+    """Tokenize with DuckDB's lexer: [(position, lowercased text), ...].
 
-    Raises InvalidQueryError for mutations or injection attempts.
+    Comments are dropped and string literals are single tokens, so a ';' or a
+    keyword inside either can never be mistaken for SQL. Only word tokens and
+    one-character operators carry their real text; that is all the validator
+    looks at.
     """
-    # Strip leading whitespace and comments
-    cleaned = re.sub(r"(/\*.*?\*/|--[^\n]*\n?)", "", sql, flags=re.DOTALL).strip()
+    out: list[tuple[int, str]] = []
+    for pos, kind in duckdb.tokenize(sql):
+        if kind == duckdb.token_type.string_const:
+            text = "<string>"
+        else:
+            word = _WORD_RE.match(sql, pos)
+            text = word.group(0).lower() if word else sql[pos:pos + 1]
+        out.append((pos, text))
+    return out
 
-    # Reject semicolons outside string literals (defense-in-depth against injection).
-    # Check comment-stripped SQL so a quote inside a comment (e.g. --')
-    # can't open a fake "string" that hides a real semicolon.
-    if _has_semicolons_outside_strings(cleaned):
-        raise InvalidQueryError(
-            "SQL queries must not contain semicolons outside string literals. "
-            "Send one statement at a time."
-        )
 
-    # Check statement starts with allowed prefix
-    first_word = cleaned.split()[0].lower() if cleaned.split() else ""
-    if first_word not in _ALLOWED_PREFIXES:
+def strip_trailing_semicolons(sql: str) -> str:
+    """Drop a trailing ';' (and anything after it, which can only be more
+    semicolons or comments once _validate_sql() has accepted the SQL)."""
+    for pos, text in _tokens(sql):
+        if text == ";":
+            return sql[:pos]
+    return sql
+
+
+def _effective_statement_type(sql: str) -> duckdb.StatementType | None:
+    """Type of the statement *sql* really runs, or None if it has none.
+
+    A dynamic PIVOT (no IN list) is expanded by the parser into
+    ``CREATE TYPE ...; SELECT ...`` wrapped, in some forms, in a transaction.
+    Those helper statements are skipped so that PIVOT keeps working; the last
+    remaining statement is the one the user wrote. Anything else in front of
+    it means the SQL is not a plain query.
+    """
+    statements = [
+        s for s in duckdb.extract_statements(sql)
+        if s.type != duckdb.StatementType.TRANSACTION
+    ]
+    if not statements:
+        return None
+    if any(s.type != duckdb.StatementType.CREATE for s in statements[:-1]):
+        return duckdb.StatementType.MULTI
+    return statements[-1].type
+
+
+def _explained_statement(sql: str, tokens: list[tuple[int, str]]) -> str:
+    """Return the statement an EXPLAIN [ANALYZE] / EXPLAIN (options) wraps."""
+    if len(tokens) > 1 and tokens[1][1] in _ANALYZE_WORDS:
+        rest = tokens[2:]
+    elif len(tokens) > 1 and tokens[1][1] == "(":
+        depth = 0
+        close = None
+        for i, (_, text) in enumerate(tokens[1:], start=1):
+            if text == "(":
+                depth += 1
+            elif text == ")":
+                depth -= 1
+                if depth == 0:
+                    close = i
+                    break
+        after = tokens[close + 1:] if close is not None else []
+        # "(...)" followed by more SQL is an option list; on its own it is a
+        # parenthesised query.
+        rest = after if after else tokens[1:]
+    else:
+        rest = tokens[1:]
+    return sql[rest[0][0]:] if rest else ""
+
+
+def _validate_sql(sql: str) -> None:
+    """Validate that SQL is a single read-only statement.
+
+    The decision is made on what DuckDB itself will parse and run — its
+    tokenizer for statement boundaries and ``duckdb.extract_statements`` for
+    the statement type — never on a cleaned-up copy of the text. (An earlier
+    version stripped comments with a regex and looked at the first word, so
+    ``SELECT '/*'; DROP TABLE t; SELECT '*/'`` and ``WITH ... DELETE`` passed.)
+
+    Allowed: SELECT in all its spellings (WITH ... SELECT, FROM-first, VALUES,
+    PIVOT, DESCRIBE, SHOW, SUMMARIZE, read-only PRAGMAs) and EXPLAIN.
+    EXPLAIN ANALYZE executes the statement it explains, so that statement must
+    itself be a SELECT. A single trailing semicolon is fine.
+
+    Raises InvalidQueryError for anything else. SQL that does not parse raises
+    DuckDB's own ParserException, exactly as executing it would.
+    """
+    tokens = _tokens(sql)
+
+    # One statement only: after the first ';' nothing but more ';' may follow.
+    seen_semicolon = False
+    for _, text in tokens:
+        if text == ";":
+            seen_semicolon = True
+        elif seen_semicolon:
+            raise InvalidQueryError(
+                "SQL queries must not contain semicolons outside string literals. "
+                "Send one statement at a time."
+            )
+    tokens = [t for t in tokens if t[1] != ";"]
+
+    statement_type = _effective_statement_type(sql)
+    if statement_type not in _READ_ONLY_TYPES:
+        first_word = tokens[0][1] if tokens else ""
         raise InvalidQueryError(
             f"Only read-only queries are allowed. "
             f"Got '{first_word}...'. Use SELECT, WITH, EXPLAIN, DESCRIBE, SHOW, or SUMMARIZE."
         )
+
+    if statement_type == duckdb.StatementType.EXPLAIN and any(
+        text in _ANALYZE_WORDS for _, text in tokens
+    ):
+        # Over-approximate: any ANALYZE word (even as an identifier) makes us
+        # check the explained statement — "EXPLAIN (ANALYZE false) DELETE"
+        # still deletes.
+        inner = _explained_statement(strip_trailing_semicolons(sql), tokens)
+        try:
+            inner_type = _effective_statement_type(inner) if inner else None
+        except duckdb.Error:
+            inner_type = None
+        if inner_type != duckdb.StatementType.SELECT:
+            raise InvalidQueryError(
+                "Only read-only queries are allowed. EXPLAIN ANALYZE executes "
+                "the statement it explains, so it may only wrap a SELECT."
+            )
 
 
 class CacheManager:
