@@ -240,3 +240,43 @@ class TestDatastoreSearchAll:
         assert result["records"] == []
         assert result["total"] == 0
         assert result["truncated"] is False
+
+
+class TestFilterQueryQuoting:
+    """U7: fq values with spaces or Solr syntax must be sent as one phrase."""
+
+    @pytest.mark.parametrize("value, expected", [
+        ("CSV", "CSV"),
+        ("health", "health"),
+        ("health-care_2.0", "health-care_2.0"),
+        ("geo*", "geo*"),
+        ("Ministry of Health", '"Ministry of Health"'),
+        ("  padded value ", '"padded value"'),
+        ("a:b", '"a:b"'),
+        ("text/csv", '"text/csv"'),
+        ("R&D (pilot)", '"R&D (pilot)"'),
+        ("C++", '"C++"'),
+        ('say "hi" now', '"say \\"hi\\" now"'),
+        ("back\\slash x", '"back\\\\slash x"'),
+        ('"already quoted"', '"already quoted"'),
+        ("[2020 TO 2024]", "[2020 TO 2024]"),
+        ("(CSV OR XLSX)", "(CSV OR XLSX)"),
+        (2024, "2024"),
+        ("", ""),
+    ])
+    def test_fq_value(self, value, expected):
+        from ontario_data.ckan_client import _fq_value
+
+        assert _fq_value(value) == expected
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_package_search_sends_quoted_fq(self, client):
+        route = respx.get(f"{BASE_URL}/api/3/action/package_search").mock(
+            return_value=httpx.Response(200, json={"success": True, "result": {"count": 0, "results": []}})
+        )
+        await client.package_search(
+            query="beds", filters={"organization": "Ministry of Health", "res_format": "CSV"},
+        )
+        fq = route.calls.last.request.url.params["fq"]
+        assert fq == 'organization:"Ministry of Health" res_format:CSV'

@@ -126,7 +126,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
   `"500"`/`"429"`/`"connect"` are searched in text that contains the URL and
   ID. Fix: classify from the exception type and HTTP status in `fan_out`
   (carry a structured flag alongside the message) instead of string matching.
-- [ ] **U7 — CKAN `fq` values unquoted** (`ckan_client.py`). Quote values that
+- [x] done — **U7 — CKAN `fq` values unquoted** (`ckan_client.py`). Quote values that
   contain whitespace or Solr special characters; leave already-quoted values
   and simple tokens alone.
 - [ ] **U8 — CKAN error bodies are lost** (`ckan_client.py` `_request`).

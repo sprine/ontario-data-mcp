@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import random
+import re
 import time
 from typing import Any
 
@@ -13,6 +14,33 @@ import httpx
 logger = logging.getLogger("ontario_data.ckan")
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+
+
+# A Solr term that needs no quoting: letters, digits, _ . - and the * ? wildcards.
+_FQ_SIMPLE_TOKEN = re.compile(r"[\w.\-*?]+")
+_FQ_GROUPS = {"[": "]", "{": "}", "(": ")"}
+
+
+def _fq_value(value: Any) -> str:
+    """Render one filter value for CKAN's Solr ``fq`` parameter.
+
+    ``fq=organization:Ministry of Health`` is parsed by Solr as
+    ``organization:Ministry`` plus two free-text terms, and characters such as
+    ``:`` or ``/`` are query syntax. Values containing whitespace or Solr
+    special characters are therefore sent as a quoted phrase (with ``\\`` and
+    ``"`` escaped). Left exactly as given: simple tokens (``CSV``,
+    ``health-care``, ``geo*``), values the caller already quoted, and explicit
+    Solr range or group syntax (``[2020 TO 2024]``, ``(CSV OR XLSX)``).
+    """
+    text = str(value).strip()
+    if not text or _FQ_SIMPLE_TOKEN.fullmatch(text):
+        return text
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        return text
+    if len(text) >= 2 and _FQ_GROUPS.get(text[0]) == text[-1]:
+        return text
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 class CKANError(Exception):
@@ -123,7 +151,7 @@ class CKANClient:
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"q": query, "rows": rows, "start": start}
         if filters:
-            fq_parts = [f"{k}:{v}" for k, v in filters.items()]
+            fq_parts = [f"{k}:{_fq_value(v)}" for k, v in filters.items()]
             params["fq"] = " ".join(fq_parts)
         if sort:
             params["sort"] = sort
