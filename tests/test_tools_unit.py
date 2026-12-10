@@ -424,6 +424,83 @@ class TestSpatialQueryValidation:
                 ctx=ctx,
             )
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bbox, message", [
+        ([-80.0, 43.0, -79.0], "must have 4 values"),
+        ([-200.0, 43.0, -79.0, 44.0], "longitudes out of range"),
+        ([-80.0, 43.0, -79.0, 95.0], "latitudes out of range"),
+    ])
+    async def test_invalid_bbox(self, populated_cache, bbox, message):
+        from ontario_data.tools.geospatial import spatial_query
+
+        ctx = make_mock_context(populated_cache)
+        with pytest.raises(ValueError, match=message):
+            await spatial_query(resource_id="test-r1", operation="within_bbox", bbox=bbox, ctx=ctx)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kwargs", [
+        {"operation": "nearest", "latitude": 43.0, "longitude": -79.0},
+        {"operation": "contains_point", "latitude": 43.0},
+        {"operation": "within_radius", "latitude": 43.0, "longitude": -79.0},
+        {"operation": "within_bbox"},
+    ])
+    async def test_invalid_operation_or_missing_parameters(self, populated_cache, kwargs):
+        from ontario_data.tools.geospatial import spatial_query
+
+        ctx = make_mock_context(populated_cache)
+        with pytest.raises(ValueError, match="Invalid operation .* or missing parameters"):
+            await spatial_query(resource_id="test-r1", ctx=ctx, **kwargs)
+
+    @pytest.mark.asyncio
+    async def test_input_errors_come_before_cache_lookup(self, cache):
+        """Even for a resource that is not cached, a bad coordinate is the error reported."""
+        from ontario_data.tools.geospatial import spatial_query
+
+        ctx = make_mock_context(cache)
+        with pytest.raises(ValueError, match="Latitude"):
+            await spatial_query(resource_id="not-cached", operation="contains_point",
+                                latitude=123, longitude=-79.0, ctx=ctx)
+
+    @pytest.mark.asyncio
+    async def test_valid_request_without_extension_reports_extension(self, populated_cache, monkeypatch):
+        from ontario_data.tools.geospatial import spatial_query
+        from ontario_data.utils import SpatialExtensionError
+
+        monkeypatch.setattr(populated_cache, "_has_spatial", False)
+        ctx = make_mock_context(populated_cache)
+        with pytest.raises(SpatialExtensionError):
+            await spatial_query(resource_id="test-r1", operation="contains_point",
+                                latitude=43.0, longitude=-79.0, ctx=ctx)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kwargs, fragment, n_params", [
+        ({"operation": "contains_point", "latitude": 43.0, "longitude": -79.0}, "ST_Contains", 4),
+        ({"operation": "within_radius", "latitude": 43.0, "longitude": -79.0, "radius_km": 5}, "distance_km <= ?", 12),
+        ({"operation": "within_bbox", "bbox": [-80.0, 43.0, -79.0, 44.0]}, "ST_MakeEnvelope", 4),
+    ])
+    async def test_builds_parameterised_sql(self, cache, monkeypatch, kwargs, fragment, n_params):
+        """The SQL itself needs the spatial extension, so only its construction is checked."""
+        from ontario_data.tools.geospatial import spatial_query
+
+        df = pd.DataFrame({"name": ["a"], "geometry_wkt": ["POINT (-79 43)"]})
+        cache.store_resource("geo-r1", "ds", 'geo_ontario_we"ird_geo-r1', df, "http://example.com")
+        monkeypatch.setattr(cache, "_has_spatial", True)
+        seen = {}
+
+        def fake_execute(sql, params=None):
+            seen["sql"], seen["params"] = sql, params
+            return []
+
+        monkeypatch.setattr(cache, "execute_sql_dict", fake_execute)
+        result = await spatial_query(resource_id="geo-r1", limit=-5, ctx=make_mock_context(cache), **kwargs)
+
+        assert fragment in seen["sql"]
+        assert 'FROM "geo_ontario_we""ird_geo-r1"' in seen["sql"]
+        assert "LIMIT 1\n" in seen["sql"]
+        assert len(seen["params"]) == n_params == seen["sql"].count("?")
+        assert "**0 rows**" in result
+        assert "The table has 1 features with geometry." in result
+
 
 class TestQueryCachedProvenance:
     """Tests for Item 10: data provenance in query_cached results."""

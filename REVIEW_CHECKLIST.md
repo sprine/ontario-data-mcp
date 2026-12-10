@@ -135,7 +135,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
 
 ## Phase 4 — Tests, tooling and improvements
 
-- [ ] **T1 — `spatial_query` validates inputs after the extension check**, so
+- [x] done — **T1 — `spatial_query` validates inputs after the extension check**, so
   three tests fail offline. Validate coordinates/bbox/operation first.
 - [ ] **T2 — Test suite takes ~130 s.** Find the cause (suspected real retry
   sleeps and extension installs) and fix it in the tests/fixtures.

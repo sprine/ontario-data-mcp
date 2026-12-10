@@ -309,17 +309,9 @@ async def spatial_query(
     # the intended cap in DuckDB, and very large values could exhaust memory.
     limit = max(1, min(limit, 10_000))
 
-    cache = get_cache(ctx)
-    table_name = require_cached(cache, resource_id)
-    table = quote_identifier(table_name)
-
-    if not cache.has_spatial_extension:
-        raise SpatialExtensionError(
-            "DuckDB spatial extension is not available. "
-            "Spatial queries require the spatial extension to be installed."
-        )
-
-    # Validate coordinates
+    # Validate the request before looking at the cache or the spatial
+    # extension: a bad coordinate is the caller's mistake and should be
+    # reported as such whether or not the extension happens to be installed.
     if latitude is not None and not (-90 <= latitude <= 90):
         raise ValueError(f"Latitude {latitude} out of range. Must be between -90 and 90.")
     if longitude is not None and not (-180 <= longitude <= 180):
@@ -330,11 +322,33 @@ async def spatial_query(
         if len(bbox) != 4:
             raise ValueError(f"Bounding box must have 4 values [min_lng, min_lat, max_lng, max_lat], got {len(bbox)}.")
         if not (-180 <= bbox[0] <= 180 and -180 <= bbox[2] <= 180):
-            raise ValueError(f"Bounding box longitudes out of range (-180 to 180).")
+            raise ValueError("Bounding box longitudes out of range (-180 to 180).")
         if not (-90 <= bbox[1] <= 90 and -90 <= bbox[3] <= 90):
-            raise ValueError(f"Bounding box latitudes out of range (-90 to 90).")
+            raise ValueError("Bounding box latitudes out of range (-90 to 90).")
 
-    if operation == "contains_point" and latitude is not None and longitude is not None:
+    has_point = latitude is not None and longitude is not None
+    required_present = {
+        "contains_point": has_point,
+        "within_radius": has_point and radius_km is not None,
+        "within_bbox": bool(bbox),
+    }
+    if not required_present.get(operation, False):
+        raise ValueError(
+            f"Invalid operation '{operation}' or missing parameters. "
+            f"Valid: contains_point (lat, lng), within_radius (lat, lng, radius_km), within_bbox (bbox)"
+        )
+
+    cache = get_cache(ctx)
+    table_name = require_cached(cache, resource_id)
+    table = quote_identifier(table_name)
+
+    if not cache.has_spatial_extension:
+        raise SpatialExtensionError(
+            "DuckDB spatial extension is not available. "
+            "Spatial queries require the spatial extension to be installed."
+        )
+
+    if operation == "contains_point":
         sql = f"""
             SELECT *, ST_Distance(
                 ST_GeomFromText(geometry_wkt),
@@ -346,7 +360,7 @@ async def spatial_query(
             LIMIT {limit}
         """
         params = [longitude, latitude, longitude, latitude]
-    elif operation == "within_radius" and latitude is not None and longitude is not None and radius_km is not None:
+    elif operation == "within_radius":
         import math
         # Haversine-based radius query (correct at all latitudes).
         # Use a degree bounding box as a cheap pre-filter, with cosine
@@ -381,7 +395,7 @@ async def spatial_query(
             latitude, latitude, longitude,               # haversine
             radius_km,                                   # final filter
         ]
-    elif operation == "within_bbox" and bbox and len(bbox) == 4:
+    else:  # within_bbox
         sql = f"""
             SELECT *
             FROM {table}
@@ -393,11 +407,6 @@ async def spatial_query(
             LIMIT {limit}
         """
         params = list(bbox)
-    else:
-        raise ValueError(
-            f"Invalid operation '{operation}' or missing parameters. "
-            f"Valid: contains_point (lat, lng), within_radius (lat, lng, radius_km), within_bbox (bbox)"
-        )
 
     records = cache.execute_sql_dict(sql, params=params)
 
