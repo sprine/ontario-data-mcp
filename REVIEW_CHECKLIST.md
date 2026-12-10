@@ -92,7 +92,7 @@ Ground rules for every item:
 - [x] done — **B9 — `.xls` accepted but `xlrd` is not a dependency** (`pyproject.toml`).
   Add `xlrd>=2.0.1` and refresh `uv.lock`. If the lock cannot be refreshed
   offline, say so and leave the item `[-]` with the reason.
-- [ ] **B10 — `StrEnum` needs Python 3.11 but `requires-python = ">=3.10"`**
+- [x] done — **B10 — `StrEnum` needs Python 3.11 but `requires-python = ">=3.10"`**
   (`portals.py`). Keep 3.10 support: `class PortalType(str, Enum)` with a
   `__str__` returning the value. *Test:* string behaviour unchanged.
 

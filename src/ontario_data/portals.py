@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum
 
 
-class PortalType(StrEnum):
+class PortalType(str, Enum):
+    """Portal backend. A str mixin rather than enum.StrEnum, which only
+    exists from Python 3.11 while this package supports 3.10."""
+
     CKAN = "ckan"
     ARCGIS_HUB = "arcgis_hub"
+
+    def __str__(self) -> str:
+        # Plain (str, Enum) prints "PortalType.CKAN"; StrEnum printed "ckan".
+        return self.value
 
 
 @dataclass(frozen=True, slots=True)
