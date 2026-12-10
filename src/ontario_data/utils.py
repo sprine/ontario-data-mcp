@@ -136,7 +136,7 @@ class PortalError(str):
 
     transient: bool
 
-    def __new__(cls, message: str, transient: bool = False) -> PortalError:
+    def __new__(cls, message: str, transient: bool = False):
         obj = super().__new__(cls, message)
         obj.transient = transient
         return obj

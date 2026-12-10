@@ -1,5 +1,6 @@
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from ontario_data.cache import CacheManager
@@ -161,9 +162,7 @@ class TestUnwrapFirstMatch:
         assert "transient" not in str(excinfo.value)
 
 
-def _status_error(status: int) -> "httpx.HTTPStatusError":
-    import httpx
-
+def _status_error(status: int) -> httpx.HTTPStatusError:
     request = httpx.Request("GET", "https://data.ontario.ca/api/3/action/package_show?id=500-connect")
     return httpx.HTTPStatusError("boom", request=request, response=httpx.Response(status, request=request))
 
@@ -182,8 +181,6 @@ class TestIsTransientError:
         assert is_transient_error(_status_error(status)) is False
 
     def test_network_and_timeout_errors(self):
-        import httpx
-
         from ontario_data.utils import is_transient_error
 
         for exc in (httpx.ConnectError("x"), httpx.ReadTimeout("x"), httpx.ConnectTimeout("x"),
@@ -191,8 +188,6 @@ class TestIsTransientError:
             assert is_transient_error(exc) is True, exc
 
     def test_other_errors_are_not_transient(self):
-        import httpx
-
         from ontario_data.utils import is_transient_error
 
         for exc in (ValueError("timeout 500 connect"), KeyError("429"), httpx.DecodingError("bad json")):
