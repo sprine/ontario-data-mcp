@@ -142,7 +142,22 @@ class TestPackageSearch:
         call_args = mock_client.get.call_args
         params = call_args.kwargs.get("params") or call_args[1].get("params", {})
         assert params["limit"] == 10
-        assert params["startindex"] == 20
+        # start is a 0-based offset; OGC Records startindex is 1-based.
+        # (This assertion used to expect 20, i.e. the off-by-one itself.)
+        assert params["startindex"] == 21
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("start, expected", [(0, None), (1, 2), (10, 11)])
+    async def test_startindex_is_one_based(self, start, expected):
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get.return_value = httpx.Response(
+            200, request=_FAKE_REQUEST, json=make_ogc_search_response([], total=0),
+        )
+        client = ArcGISHubClient(base_url="https://open.ottawa.ca", http_client=mock_client)
+        await client.package_search(query="test", rows=10, start=start)
+
+        params = mock_client.get.call_args.kwargs["params"]
+        assert params.get("startindex") == expected
 
     @pytest.mark.asyncio
     async def test_empty_results(self):

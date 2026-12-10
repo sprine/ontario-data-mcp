@@ -66,10 +66,12 @@ class ArcGISHubClient:
             )
 
         client = await self._get_client()
-        # OGC Records API uses 1-based startindex
+        # `start` is a 0-based offset (CKAN convention); the OGC Records API's
+        # startindex is 1-based, so offset N means startindex N + 1. Sending
+        # the offset unchanged repeated the last item of the previous page.
         params: dict[str, Any] = {"limit": rows}
         if start > 0:
-            params["startindex"] = start
+            params["startindex"] = start + 1
         if query and query != "*:*":
             params["q"] = query
         if self._owner_filter:

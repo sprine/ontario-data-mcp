@@ -107,7 +107,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
   Fix: when CKAN-style filters are set, skip ArcGIS portals and report them as
   skipped with the reason "filters not supported"; `list_geo_datasets` only
   queries CKAN portals and says so.
-- [ ] **U2 — ArcGIS pagination off by one** (`arcgis_client.py`). OGC Records
+- [x] done — **U2 — ArcGIS pagination off by one** (`arcgis_client.py`). OGC Records
   `startindex` is 1-based; pass `start + 1`.
 - [ ] **U3 — Datastore download silently truncated** (`ckan_client.py`
   `datastore_search_all`, `tools/retrieval.py`). The 500,000-row cap only
