@@ -89,7 +89,7 @@ Ground rules for every item:
   (`tools/querying.py`). Aware `now` compared with DuckDB's naive `expires_at`
   raises `TypeError`, which is swallowed. Treat naive as UTC (reuse
   `staleness.py` logic rather than duplicating it).
-- [ ] **B9 — `.xls` accepted but `xlrd` is not a dependency** (`pyproject.toml`).
+- [x] done — **B9 — `.xls` accepted but `xlrd` is not a dependency** (`pyproject.toml`).
   Add `xlrd>=2.0.1` and refresh `uv.lock`. If the lock cannot be refreshed
   offline, say so and leave the item `[-]` with the reason.
 - [ ] **B10 — `StrEnum` needs Python 3.11 but `requires-python = ">=3.10"`**
