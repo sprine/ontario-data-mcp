@@ -149,6 +149,9 @@ import pandas
 from ontario_data.cache import CacheManager
 from ontario_data.staleness import get_staleness_info
 
+# Offline, each INSTALL attempt costs half a second; LOAD alone is enough here.
+CacheManager._install_extension = staticmethod(lambda conn, name: None)
+
 cache = CacheManager(db_path=sys.argv[1])
 cache.initialize()
 cache.store_resource("r1", "ds1", "t_tz", pandas.DataFrame({"x": [1]}), "http://example.com")

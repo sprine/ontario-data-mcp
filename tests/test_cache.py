@@ -12,6 +12,42 @@ def cache(tmp_path):
     return mgr
 
 
+class TestExtensionLoading:
+    """T2: start-up must not try to download what is already available."""
+
+    def test_builtin_extension_loads_without_install(self, tmp_path, monkeypatch):
+        attempts = []
+        monkeypatch.setattr(
+            CacheManager, "_install_extension",
+            staticmethod(lambda conn, name: attempts.append(name)),
+        )
+        conn = duckdb.connect(str(tmp_path / "ext.duckdb"))
+        try:
+            assert CacheManager._load_extension(conn, "json") is True
+        finally:
+            conn.close()
+        assert attempts == []
+
+    def test_missing_extension_is_installed_once_then_reported(self, tmp_path, monkeypatch):
+        attempts = []
+
+        def failing_install(conn, name):
+            attempts.append(name)
+            raise duckdb.IOException("offline")
+
+        monkeypatch.setattr(CacheManager, "_install_extension", staticmethod(failing_install))
+        conn = duckdb.connect(str(tmp_path / "ext.duckdb"))
+        try:
+            assert CacheManager._load_extension(conn, "no_such_extension_xyz") is False
+        finally:
+            conn.close()
+        assert attempts == ["no_such_extension_xyz"]
+
+    def test_initialize_records_loaded_extensions(self, cache):
+        assert "json" in cache._extensions
+        assert cache.has_spatial_extension == ("spatial" in cache._extensions)
+
+
 class TestInitialization:
     def test_creates_metadata_tables(self, cache):
         tables = cache.execute_sql(

@@ -346,36 +346,42 @@ class CacheManager:
                     cached_at TIMESTAMP
                 )
             """)
-            # Install and load extensions.
             # httpfs is intentionally excluded: it enables reading arbitrary
             # local/remote files via SQL (e.g. read_csv('file:///etc/passwd')),
             # which is a security risk in a user-facing query tool.
-            for ext in ["json"]:
-                try:
-                    conn.execute(f"INSTALL {ext}")
-                    conn.execute(f"LOAD {ext}")
-                    self._extensions.append(ext)
-                except Exception:
-                    try:
-                        conn.execute(f"LOAD {ext}")
-                        self._extensions.append(ext)
-                    except Exception:
-                        pass
+            if self._load_extension(conn, "json"):
+                self._extensions.append("json")
 
             # Spatial extension — track availability
-            try:
-                conn.execute("INSTALL spatial")
-                conn.execute("LOAD spatial")
+            self._has_spatial = self._load_extension(conn, "spatial")
+            if self._has_spatial:
                 self._extensions.append("spatial")
-                self._has_spatial = True
-            except Exception:
-                try:
-                    conn.execute("LOAD spatial")
-                    self._extensions.append("spatial")
-                    self._has_spatial = True
-                except Exception:
-                    self._has_spatial = False
-                    logger.info("DuckDB spatial extension not available")
+            else:
+                logger.info("DuckDB spatial extension not available")
+
+    @staticmethod
+    def _install_extension(conn: duckdb.DuckDBPyConnection, name: str) -> None:
+        """Download a DuckDB extension (needs network access)."""
+        conn.execute(f"INSTALL {name}")
+
+    @classmethod
+    def _load_extension(cls, conn: duckdb.DuckDBPyConnection, name: str) -> bool:
+        """Load an extension, installing it first only if it is missing.
+
+        Trying LOAD first keeps start-up offline-friendly: built-in and
+        already-installed extensions never trigger a download attempt.
+        """
+        try:
+            conn.execute(f"LOAD {name}")
+            return True
+        except duckdb.Error:
+            pass
+        try:
+            cls._install_extension(conn, name)
+            conn.execute(f"LOAD {name}")
+            return True
+        except duckdb.Error:
+            return False
 
     @property
     def has_spatial_extension(self) -> bool:

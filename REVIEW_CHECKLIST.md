@@ -137,7 +137,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
 
 - [x] done — **T1 — `spatial_query` validates inputs after the extension check**, so
   three tests fail offline. Validate coordinates/bbox/operation first.
-- [ ] **T2 — Test suite takes ~130 s.** Find the cause (suspected real retry
+- [x] done — **T2 — Test suite takes ~130 s.** Find the cause (suspected real retry
   sleeps and extension installs) and fix it in the tests/fixtures.
   Accept: suite runs in well under 30 s offline with no failures.
 - [ ] **T3 — No CI.** Add `.github/workflows/tests.yml`: ruff + pytest on
