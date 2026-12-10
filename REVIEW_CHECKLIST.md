@@ -122,7 +122,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
   `spatial_query` assumes lon/lat. Reproject to EPSG:4326 when a CRS is known
   and differs; record the original CRS in the response; warn when CRS is
   unknown.
-- [ ] **U6 — Transient-error detection by substring** (`utils.py`).
+- [x] done — **U6 — Transient-error detection by substring** (`utils.py`).
   `"500"`/`"429"`/`"connect"` are searched in text that contains the URL and
   ID. Fix: classify from the exception type and HTTP status in `fan_out`
   (carry a structured flag alongside the message) instead of string matching.

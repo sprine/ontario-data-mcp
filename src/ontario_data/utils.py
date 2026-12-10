@@ -7,6 +7,8 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import urlsplit
 
+import httpx
+
 from ontario_data.cache import CacheManager, InvalidQueryError  # noqa: F401
 from ontario_data.portals import PORTALS, PortalType
 from ontario_data.protocols import PortalClient
@@ -22,6 +24,7 @@ __all__ = [
     "make_table_name", "make_geo_table_name", "require_cached", "infer_portal_from_table",
     "arcgis_guard", "is_arcgis_portal", "get_lifespan_state",
     "fetch_bounded", "DownloadTooLargeError", "FiltersNotSupportedError",
+    "PortalError", "is_transient_error",
 ]
 
 T = TypeVar("T")
@@ -101,6 +104,48 @@ def parse_portal_id(id_str: str, known_portals: set[str]) -> tuple[str | None, s
     return None, id_str
 
 
+# HTTP statuses that mean "try again later" rather than "this does not exist".
+TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """True if *exc* is a rate limit, server error, timeout or connection
+    failure — something a retry may fix — judged from the exception's type
+    and HTTP status, never from its text.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in TRANSIENT_STATUS_CODES
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+        return True
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+        return True
+    # Portal client errors that carry the HTTP status (e.g. CKANError).
+    return getattr(exc, "status_code", None) in TRANSIENT_STATUS_CODES
+
+
+class PortalError(str):
+    """A portal's error message from fan_out, plus whether it was transient.
+
+    It is a str so the ``(portal, result, error)`` tuples keep their shape
+    and existing callers can go on formatting the error. The ``transient``
+    flag is set from the exception itself (see is_transient_error); the
+    message is free text that includes URLs and IDs — a resource ID such as
+    "5003e..." or a host with "connect" in it used to be mistaken for an
+    HTTP 500 or a connection failure when the text was searched.
+    """
+
+    transient: bool
+
+    def __new__(cls, message: str, transient: bool = False) -> PortalError:
+        obj = super().__new__(cls, message)
+        obj.transient = transient
+        return obj
+
+    @classmethod
+    def from_exception(cls, exc: BaseException) -> PortalError:
+        return cls(str(exc), transient=is_transient_error(exc))
+
+
 async def fan_out(
     ctx: Context,
     portal: str | None,
@@ -111,7 +156,8 @@ async def fan_out(
     """Run fn(portal_key) across portals.
 
     first_match=False (default): asyncio.gather all portals, collect all results.
-      Returns [(portal_key, result_or_None, error_or_None), ...].
+      Returns [(portal_key, result_or_None, error_or_None), ...]. An error is
+      a PortalError: the message as a str, with a ``transient`` flag.
     first_match=True: try portals sequentially in PORTALS dict order.
       Return on first success. Swallow errors and continue.
       On all-fail, return all errors so caller can build a diagnostic message.
@@ -133,7 +179,7 @@ async def fan_out(
                 result = await fn(key)
                 return [(key, result, None)]
             except Exception as exc:
-                errors.append((key, None, str(exc)))
+                errors.append((key, None, PortalError.from_exception(exc)))
         return errors
 
     # Parallel fan-out
@@ -142,12 +188,9 @@ async def fan_out(
             result = await fn(key)
             return (key, result, None)
         except Exception as exc:
-            return (key, None, str(exc))
+            return (key, None, PortalError.from_exception(exc))
 
     return list(await asyncio.gather(*[_safe(k) for k in keys]))
-
-
-_TRANSIENT_INDICATORS = ("429", "500", "502", "503", "504", "timeout", "timed out", "connect")
 
 
 def unwrap_first_match(
@@ -170,10 +213,7 @@ def unwrap_first_match(
         if results
         else "no portals available"
     )
-    has_transient = any(
-        any(indicator in (err or "").lower() for indicator in _TRANSIENT_INDICATORS)
-        for _, _, err in (results or [])
-    )
+    has_transient = any(getattr(err, "transient", False) for _, _, err in (results or []))
     if has_transient:
         raise ValueError(
             f"{entity_type} '{bare_id}': one or more portals returned a transient error "

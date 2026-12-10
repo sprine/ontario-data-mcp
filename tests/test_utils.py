@@ -134,6 +134,120 @@ class TestUnwrapFirstMatch:
         with pytest.raises(ValueError, match="Dataset 'ds1' not found"):
             unwrap_first_match(results, "ds1")
 
+    def test_transient_flag_gives_retry_message(self):
+        from ontario_data.utils import PortalError
+
+        results = [
+            ("ontario", None, PortalError("Not found")),
+            ("toronto", None, PortalError("server said no", transient=True)),
+        ]
+        with pytest.raises(ValueError, match="transient error"):
+            unwrap_first_match(results, "abc123")
+
+    @pytest.mark.parametrize("message", [
+        # U6: none of these is a transient failure, whatever digits or words they contain.
+        "Resource 5003e1f0-429a-4b1c-8502-d3a1b2c35040 not found",
+        "404 Not Found for url https://connect.example.com/api/3/action/package_show?id=x",
+        "Client error '404 Not Found' for url 'https://data.ontario.ca/dataset/timeout-study-500'",
+        "Not found: disconnected-youth-survey",
+    ])
+    def test_error_text_is_not_searched_for_transient_hints(self, message):
+        from ontario_data.utils import PortalError
+
+        results = [("ontario", None, PortalError(message)), ("toronto", None, message)]
+        with pytest.raises(ValueError) as excinfo:
+            unwrap_first_match(results, "abc123")
+        assert "not found. Tried:" in str(excinfo.value)
+        assert "transient" not in str(excinfo.value)
+
+
+def _status_error(status: int) -> "httpx.HTTPStatusError":
+    import httpx
+
+    request = httpx.Request("GET", "https://data.ontario.ca/api/3/action/package_show?id=500-connect")
+    return httpx.HTTPStatusError("boom", request=request, response=httpx.Response(status, request=request))
+
+
+class TestIsTransientError:
+    @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+    def test_retryable_statuses(self, status):
+        from ontario_data.utils import is_transient_error
+
+        assert is_transient_error(_status_error(status)) is True
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 422])
+    def test_client_errors_are_not_transient(self, status):
+        from ontario_data.utils import is_transient_error
+
+        assert is_transient_error(_status_error(status)) is False
+
+    def test_network_and_timeout_errors(self):
+        import httpx
+
+        from ontario_data.utils import is_transient_error
+
+        for exc in (httpx.ConnectError("x"), httpx.ReadTimeout("x"), httpx.ConnectTimeout("x"),
+                    httpx.ReadError("x"), httpx.RemoteProtocolError("x"), TimeoutError()):
+            assert is_transient_error(exc) is True, exc
+
+    def test_other_errors_are_not_transient(self):
+        import httpx
+
+        from ontario_data.utils import is_transient_error
+
+        for exc in (ValueError("timeout 500 connect"), KeyError("429"), httpx.DecodingError("bad json")):
+            assert is_transient_error(exc) is False, exc
+
+    def test_status_code_attribute_is_honoured(self):
+        from ontario_data.utils import is_transient_error
+
+        class WithStatus(Exception):
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+        assert is_transient_error(WithStatus(503)) is True
+        assert is_transient_error(WithStatus(404)) is False
+
+
+class TestFanOutErrorClassification:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("first_match", [True, False])
+    async def test_errors_carry_transient_flag(self, make_portal_context, first_match):
+        from ontario_data.utils import PortalError, fan_out
+
+        async def fn(pk: str):
+            if pk == "ontario":
+                raise _status_error(503)
+            if pk == "toronto":
+                raise _status_error(404)
+            raise ValueError("Resource 5003-connect not found")
+
+        results = await fan_out(make_portal_context(), None, fn, first_match=first_match)
+        by_portal = {pk: err for pk, _, err in results}
+        assert all(isinstance(e, PortalError) and isinstance(e, str) for e in by_portal.values())
+        assert by_portal["ontario"].transient is True
+        assert by_portal["toronto"].transient is False
+        assert by_portal["ottawa"].transient is False
+        assert "boom" in by_portal["ontario"]
+
+    @pytest.mark.asyncio
+    async def test_resolve_dataset_distinguishes_transient_from_not_found(self, make_portal_context):
+        def client(exc):
+            c = AsyncMock()
+            c.package_show.side_effect = exc
+            return c
+
+        portals = ("ontario", "toronto", "ottawa", "waterloo", "kitchener", "region-waterloo")
+        ctx = make_portal_context(portal_clients={p: client(_status_error(404)) for p in portals})
+        with pytest.raises(ValueError, match="'ds-500-timeout' not found"):
+            await resolve_dataset(ctx, "ds-500-timeout")
+
+        clients = {p: client(_status_error(404)) for p in portals}
+        clients["toronto"] = client(_status_error(429))
+        ctx = make_portal_context(portal_clients=clients)
+        with pytest.raises(ValueError, match="transient error"):
+            await resolve_dataset(ctx, "plain-id")
+
 
 class TestResolveDataset:
     @pytest.mark.asyncio
