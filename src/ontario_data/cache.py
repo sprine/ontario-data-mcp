@@ -25,6 +25,24 @@ class InvalidQueryError(Exception):
     pass
 
 
+def utc_timestamp(dt: datetime | None = None) -> datetime:
+    """Return *dt* (default: now) as a naive datetime in UTC, for binding to
+    the cache's TIMESTAMP columns.
+
+    Every timestamp written to the cache must go through this. DuckDB binds a
+    timezone-aware datetime as TIMESTAMPTZ and converts it to the *session's
+    local* time when storing it in a plain TIMESTAMP column, while all readers
+    (staleness.py) treat stored values as UTC — so on a machine outside UTC
+    every staleness verdict was off by the UTC offset. A naive value is stored
+    as-is. A naive *dt* argument is taken to be UTC already.
+    """
+    if dt is None:
+        dt = datetime.now(timezone.utc)
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def quote_identifier(name: Any) -> str:
     """Quote a table or column name for interpolation into SQL.
 
@@ -544,7 +562,7 @@ class CacheManager:
                     type_notes.append(note)
 
                 # Record metadata
-                now = datetime.now(timezone.utc)
+                now = utc_timestamp()
                 size_row = conn.execute(
                     "SELECT estimated_size FROM duckdb_tables() WHERE table_name = ?",
                     [table_name],
@@ -716,7 +734,11 @@ class CacheManager:
             fields = [{"name": col, "type": typ} for col, typ in zip(columns, type_names)]
             return rows, fields
 
-    def update_expires_at(self, resource_id: str, expires_at):
+    def update_expires_at(self, resource_id: str, expires_at: datetime):
+        """Set when a cached resource goes stale. Aware datetimes are
+        converted to UTC; naive ones are taken as UTC."""
+        expires_at = utc_timestamp(expires_at)
+
         def _do(conn):
             conn.execute(
                 "UPDATE _cache_metadata SET expires_at = ? WHERE resource_id = ?",
@@ -727,7 +749,7 @@ class CacheManager:
 
     def store_dataset_metadata(self, dataset_id: str, metadata: dict[str, Any]):
         def _do(conn):
-            now = datetime.now(timezone.utc)
+            now = utc_timestamp()
             conn.execute(
                 """INSERT OR REPLACE INTO _dataset_metadata (dataset_id, metadata, cached_at)
                    VALUES (?, ?, ?)""",
