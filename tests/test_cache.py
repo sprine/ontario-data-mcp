@@ -428,3 +428,115 @@ class TestDatasetMetadata:
         cache.store_dataset_metadata("ds1", meta)
         result = cache.get_dataset_metadata("ds1")
         assert result["title"] == "Test"
+
+
+class TestConcurrentConnections:
+    """Connections to one file share a DuckDB instance within a process, and the
+    sandbox settings (external access, memory limit, locked configuration) are
+    instance-wide. Since I1 moved cache work to threads, connections must not
+    overlap."""
+
+    @pytest.fixture
+    def big(self, cache):
+        cache.store_resource("r1", "ds1", "ds_numbers", pd.DataFrame({"n": range(1000)}), "http://x/r1")
+        return cache
+
+    def test_parallel_sandboxed_queries(self, big):
+        import threading
+
+        barrier = threading.Barrier(4)
+        results, errors = [], []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(5):
+                    rows, _fields = big.query_with_meta('SELECT SUM(n) AS s FROM "ds_numbers"')
+                    results.append(rows[0]["s"])
+            except Exception as exc:  # noqa: BLE001 - collected and asserted below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+
+        assert errors == []
+        assert results == [499500] * 20
+
+    def test_store_while_sandboxed_queries_run(self, big):
+        """Three queries hold sandboxed connections while another thread stores a resource."""
+        import threading
+
+        errors, sums = [], []
+        stop = threading.Event()
+        inside_sandbox = threading.Event()
+        real_sandbox = big._connect_sandboxed
+
+        def signalling_sandbox():
+            ctx = real_sandbox()
+            conn = ctx.__enter__()
+            inside_sandbox.set()
+
+            class _Wrapped:
+                def __enter__(self):
+                    return conn
+
+                def __exit__(self, *exc):
+                    return ctx.__exit__(*exc)
+
+            return _Wrapped()
+
+        big._connect_sandboxed = signalling_sandbox
+
+        def reader():
+            try:
+                while not stop.is_set():
+                    rows, _fields = big.query_with_meta('SELECT SUM(n) AS s FROM "ds_numbers"')
+                    sums.append(rows[0]["s"])
+            except Exception as exc:  # noqa: BLE001 - collected and asserted below
+                errors.append(exc)
+
+        readers = [threading.Thread(target=reader) for _ in range(3)]
+        for t in readers:
+            t.start()
+        try:
+            assert inside_sandbox.wait(timeout=10)
+            for i in range(5):
+                big.store_resource(f"w{i}", "ds2", f"ds_written_{i}", pd.DataFrame({"v": [i, i + 1]}), "http://x/w")
+        finally:
+            stop.set()
+            for t in readers:
+                t.join(timeout=30)
+
+        assert errors == []
+        assert sums and set(sums) == {499500}
+        for i in range(5):
+            assert big.query(f'SELECT v FROM "ds_written_{i}" ORDER BY v') == [{"v": i}, {"v": i + 1}]
+
+    def test_trusted_connection_after_sandbox_is_unrestricted(self, big):
+        """The sandbox must not leak into the next trusted connection."""
+        big.query('SELECT 1 AS one')
+        with big._connect() as conn:
+            assert conn.execute("SELECT current_setting('enable_external_access')").fetchone()[0] is True
+            assert conn.execute("SELECT current_setting('lock_configuration')").fetchone()[0] is False
+
+    def test_lock_is_released_after_errors_and_timeouts(self, big, monkeypatch):
+        with pytest.raises(duckdb.Error):
+            big.query("SELECT * FROM no_such_table_here")
+        monkeypatch.setattr(CacheManager, "QUERY_TIMEOUT", 0.3)
+        with pytest.raises(InvalidQueryError, match="timeout"):
+            big.query("SELECT COUNT(*) FROM range(1000000) a, range(1000000) b")
+
+        import threading
+
+        got = []
+        t = threading.Thread(target=lambda: got.append(big.query('SELECT COUNT(*) AS c FROM "ds_numbers"')))
+        t.start()
+        t.join(timeout=10)
+        assert got == [[{"c": 1000}]]
+
+    def test_same_thread_nesting_does_not_deadlock(self, big):
+        with big._connect() as outer, big._connect() as inner:
+            assert outer.execute("SELECT 1").fetchone() == inner.execute("SELECT 1").fetchone()

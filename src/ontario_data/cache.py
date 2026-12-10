@@ -253,6 +253,10 @@ class CacheManager:
 
     Opens a short-lived connection per operation so multiple MCP server
     processes can share the same database file without lock contention.
+
+    Within one process, connections are serialized by a lock (see
+    _connection_lock): callers may use a CacheManager from several threads,
+    but only one connection is open at a time.
     """
 
     def __init__(self, db_path: str | None = None):
@@ -266,23 +270,39 @@ class CacheManager:
         self._extensions: list[str] = []
         self._has_spatial = False
 
+    # Connections to the same file share one DuckDB instance inside a process,
+    # and the sandbox settings below (external access, memory limit, locked
+    # configuration) apply to that whole instance, not to one connection. Tools
+    # run cache work in worker threads, so without this lock a sandboxed query
+    # would cripple a concurrent store_resource ("Table with name df does not
+    # exist") and two sandboxed queries would trip over each other's locked
+    # configuration. Every connection is therefore opened and closed under one
+    # process-wide lock: connections never overlap, and the instance is torn
+    # down (settings and all) when each one closes. Re-entrant so a method may
+    # open a second connection on the thread that already holds one.
+    _connection_lock = threading.RLock()
+
+    @contextmanager
+    def _open(self, *, load_extensions: bool = True):
+        with CacheManager._connection_lock:
+            conn = duckdb.connect(self.db_path)
+            try:
+                if load_extensions:
+                    for ext in self._extensions:
+                        conn.execute(f"LOAD {ext}")
+                yield conn
+            finally:
+                conn.close()
+
     @contextmanager
     def _connect_raw(self):
-        conn = duckdb.connect(self.db_path)
-        try:
+        with self._open(load_extensions=False) as conn:
             yield conn
-        finally:
-            conn.close()
 
     @contextmanager
     def _connect(self):
-        conn = duckdb.connect(self.db_path)
-        try:
-            for ext in self._extensions:
-                conn.execute(f"LOAD {ext}")
+        with self._open() as conn:
             yield conn
-        finally:
-            conn.close()
 
     @contextmanager
     def _connect_sandboxed(self):
@@ -290,19 +310,17 @@ class CacheManager:
 
         Prevents read_csv('/etc/passwd'), httpfs, etc. — defense in depth
         on top of _validate_sql().
+
+        The settings are instance-wide; _connection_lock guarantees no other
+        connection in this process is open while they are in force.
         """
-        conn = duckdb.connect(self.db_path)
-        try:
-            for ext in self._extensions:
-                conn.execute(f"LOAD {ext}")
+        with self._open() as conn:
             conn.execute("SET enable_external_access = false")
             conn.execute(f"SET memory_limit = '{_QUERY_MEMORY_LIMIT}'")
             # Freeze settings so user SQL (e.g. PRAGMA memory_limit) can't
             # undo the sandbox for the lifetime of this connection.
             conn.execute("SET lock_configuration = true")
             yield conn
-        finally:
-            conn.close()
 
     def _with_retry(self, fn, max_attempts=3):
         """Retry with linear backoff (100ms, 200ms, 300ms) when another
