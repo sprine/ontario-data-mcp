@@ -95,7 +95,7 @@ class TestZipExtraction:
         monkeypatch.setattr(geospatial, "MAX_ZIP_EXTRACTED_BYTES", 100_000)
         content = make_zip({"bomb.shp": b"\0" * 1_000_000})
         ctx = make_ctx(cache, ckan_client_for("ZIP"))
-        with patch.object(geospatial, "fetch_bounded", AsyncMock(return_value=content)):
-            with pytest.raises(DownloadTooLargeError):
-                await geospatial.load_geodata(resource_id="ontario:res-0001", ctx=ctx)
+        fetch = patch.object(geospatial, "fetch_bounded", AsyncMock(return_value=content))
+        with fetch, pytest.raises(DownloadTooLargeError):
+            await geospatial.load_geodata(resource_id="ontario:res-0001", ctx=ctx)
         assert not cache.is_cached("res-0001")

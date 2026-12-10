@@ -40,7 +40,7 @@ Ground rules for every item:
   Fix: before extracting, sum `ZipInfo.file_size` and refuse above a cap tied
   to `MAX_DOWNLOAD_BYTES` (and a sane member-count cap). Keep the existing
   path-traversal check.
-- [ ] **S4 — Download URL scheme check** (`utils.py` `fetch_bounded`).
+- [x] done — **S4 — Download URL scheme check** (`utils.py` `fetch_bounded`).
   Fix: refuse anything but `http`/`https` with a clear error. (Host
   allow-listing is out of scope — portals legitimately link to third-party
   hosts.)

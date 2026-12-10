@@ -5,6 +5,7 @@ import os
 import re
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, TypeVar
+from urllib.parse import urlsplit
 
 from ontario_data.cache import CacheManager, InvalidQueryError  # noqa: F401
 from ontario_data.portals import PORTALS, PortalType
@@ -321,8 +322,17 @@ async def fetch_bounded(
     """GET a URL, streaming the body and aborting once it exceeds max_bytes.
 
     Portal metadata controls these URLs, so a huge or malicious file must not
-    be able to exhaust process memory.
+    be able to exhaust process memory. For the same reason only http(s) URLs
+    are fetched: a resource whose URL is file://, ftp:// or anything else is
+    refused with a ValueError before any request is made. Hosts are not
+    restricted — portals legitimately link to third-party hosts.
     """
+    scheme = urlsplit(str(url)).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Refusing to download {url!r}: only http and https URLs are supported"
+            + (f" (got '{scheme}')." if scheme else " (no URL scheme).")
+        )
     async with http_client.stream("GET", url, timeout=timeout, follow_redirects=True) as resp:
         resp.raise_for_status()
         declared = resp.headers.get("content-length")
