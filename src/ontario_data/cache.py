@@ -435,7 +435,9 @@ class CacheManager:
         source_url: str,
     ) -> list[dict[str, str]]:
         """Upsert: drops the previous table for this resource_id (if any)
-        before creating the new one, so re-downloads are safe.
+        before creating the new one, so re-downloads are safe. An orphaned
+        table of the same name (no metadata row) is replaced; a table that
+        belongs to a different resource is not.
 
         Text columns that are entirely numeric are cast to DOUBLE (see
         _detect_numeric_varchars). Returns the type decisions — which columns
@@ -466,8 +468,26 @@ class CacheManager:
                         "DELETE FROM _cache_metadata WHERE resource_id = ?", [resource_id]
                     )
 
-                # Create table from DataFrame
-                conn.execute(f"CREATE TABLE {quote_identifier(table_name)} AS SELECT * FROM df")
+                # The name may still belong to another resource (table names
+                # embed only the first 8 characters of the resource ID).
+                # Replacing that table would corrupt the other entry, so refuse.
+                owner = conn.execute(
+                    "SELECT resource_id FROM _cache_metadata WHERE table_name = ?",
+                    [table_name],
+                ).fetchone()
+                if owner:
+                    raise ValueError(
+                        f"Cannot cache resource '{resource_id}': table '{table_name}' "
+                        f"already holds resource '{owner[0]}'. Remove that resource first."
+                    )
+
+                # Create table from DataFrame. OR REPLACE: a table left behind
+                # without a metadata row (interrupted run, older version) is
+                # an orphan nobody can refresh or remove through the cache;
+                # plain CREATE TABLE would fail on it forever.
+                conn.execute(
+                    f"CREATE OR REPLACE TABLE {quote_identifier(table_name)} AS SELECT * FROM df"
+                )
 
                 # Cast text columns that are numeric through and through.
                 type_notes: list[dict[str, str]] = []

@@ -73,7 +73,7 @@ Ground rules for every item:
   `_detect_numeric_varchars` and `profile_data`.
   Fix: stringify then strip column names; use the shared identifier-quoting
   helper from S2 everywhere an identifier is interpolated.
-- [ ] **B6 — Orphaned table blocks re-download forever** (`cache.py`
+- [x] done — **B6 — Orphaned table blocks re-download forever** (`cache.py`
   `store_resource`). If the table exists without a metadata row,
   `CREATE TABLE` fails. Use `CREATE OR REPLACE TABLE`.
 - [ ] **B7 — `validate_result` passes false claims** (`validate_results.py`

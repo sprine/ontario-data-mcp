@@ -289,18 +289,56 @@ class TestEmptyDataFrame:
         with pytest.raises(ValueError, match="no columns"):
             cache.store_resource("r_nocols", "ds1", "nocols_tbl", df, "http://example.com")
 
-    def test_transaction_rolls_back_on_duplicate_table(self, cache):
-        """If CREATE TABLE fails (duplicate name without a prior cache entry),
-        the transaction rolls back and no partial metadata row is left."""
-        df = pd.DataFrame({"x": [1, 2]})
-        # Manually create a table with the target name so CREATE TABLE will conflict.
-        cache.execute_sql('CREATE TABLE orphan_tbl (x INTEGER)')
+    def test_orphaned_table_is_replaced(self, cache):
+        """B6: a table without a metadata row must not block the download forever.
 
-        with pytest.raises(Exception):
-            cache.store_resource("r_dup", "ds1", "orphan_tbl", df, "http://example.com")
+        (This used to be test_transaction_rolls_back_on_duplicate_table, which
+        asserted that store_resource raises here — the bug itself.)
+        """
+        cache.execute_sql("CREATE TABLE orphan_tbl (x INTEGER, stale VARCHAR)")
+        cache.execute_sql("INSERT INTO orphan_tbl VALUES (99, 'old')")
 
-        # Metadata must NOT have been written.
-        assert not cache.is_cached("r_dup")
+        cache.store_resource("r_dup", "ds1", "orphan_tbl", pd.DataFrame({"x": [1, 2]}), "http://example.com")
+
+        assert cache.is_cached("r_dup")
+        assert cache.query("SELECT * FROM orphan_tbl ORDER BY x") == [{"x": 1}, {"x": 2}]
+        # ...and it can be stored again and removed like any other resource.
+        cache.store_resource("r_dup", "ds1", "orphan_tbl", pd.DataFrame({"x": [3]}), "http://example.com")
+        assert cache.query("SELECT * FROM orphan_tbl") == [{"x": 3}]
+        cache.remove_resource("r_dup")
+        assert cache.execute_sql("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'orphan_tbl'")[0][0] == 0
+
+    def test_table_owned_by_another_resource_is_not_replaced(self, cache):
+        cache.store_resource("r_first", "ds1", "shared_tbl", pd.DataFrame({"x": [1]}), "http://example.com")
+        with pytest.raises(ValueError, match="already holds resource 'r_first'"):
+            cache.store_resource("r_second", "ds1", "shared_tbl", pd.DataFrame({"x": [2]}), "http://example.com")
+        assert cache.query("SELECT * FROM shared_tbl") == [{"x": 1}]
+        assert cache.is_cached("r_first")
+        assert not cache.is_cached("r_second")
+
+    def test_transaction_rolls_back_on_failure(self, cache, monkeypatch):
+        """If storing fails part-way, neither the table nor a metadata row is left."""
+        def boom(conn, table_name):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(CacheManager, "_detect_numeric_varchars", staticmethod(boom))
+        with pytest.raises(RuntimeError, match="boom"):
+            cache.store_resource("r_fail", "ds1", "fail_tbl", pd.DataFrame({"x": [1]}), "http://example.com")
+
+        assert not cache.is_cached("r_fail")
+        assert cache.execute_sql("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'fail_tbl'")[0][0] == 0
+
+    def test_failed_refresh_keeps_previous_data(self, cache, monkeypatch):
+        cache.store_resource("r_keep", "ds1", "keep_tbl", pd.DataFrame({"x": [1]}), "http://example.com")
+
+        def boom(conn, table_name):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(CacheManager, "_detect_numeric_varchars", staticmethod(boom))
+        with pytest.raises(RuntimeError):
+            cache.store_resource("r_keep", "ds1", "keep_tbl", pd.DataFrame({"x": [2]}), "http://example.com")
+        assert cache.is_cached("r_keep")
+        assert cache.query("SELECT * FROM keep_tbl") == [{"x": 1}]
 
 
 class TestDatasetMetadata:
