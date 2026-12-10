@@ -247,6 +247,48 @@ class TestClaimVsResults:
         assert result.valid is True
 
 
+class TestNumericTolerance:
+    """B7: tolerance follows the precision of the claim, not a flat 0.5."""
+
+    def _validate(self, cache, data_value, claim):
+        _store(cache, "t_tol", pd.DataFrame({"metric": ["m"], "value": [data_value]}))
+        return validate(sql='SELECT value FROM "t_tol"', claim=claim, cache=cache)
+
+    @pytest.mark.parametrize("data_value, claim", [
+        (0.1, "The rate was 45.2%."),      # 0.452 vs 0.1 passed with abs_tol=0.5
+        (0.1, "The ratio was 0.55."),
+        (0.9, "The ratio was 0.55."),
+        (45.9, "The share was 45.2%."),
+        (0.46, "The share was 45.2%."),
+        (12.0, "The average was 12.4."),
+        (0.0, "The ratio was 0.3."),
+    ])
+    def test_false_claims_do_not_pass(self, cache, data_value, claim):
+        assert self._validate(cache, data_value, claim).valid is False
+
+    @pytest.mark.parametrize("data_value, claim", [
+        (0.4519, "The rate was 45.2%."),
+        (45.2, "The rate was 45.2%."),
+        (45.23, "The rate was 45.2%."),    # rounds to 45.2
+        (0.452, "The rate was 45.2%."),
+        (0.4549, "The rate was 45%."),     # 45.49% rounds to 45%
+        (12.449, "The average was 12.4."),
+        (12.351, "The average was 12.4."),
+        (0.5549, "The ratio was 0.55."),
+        (1234.5, "The total was 1,234.50."),
+    ])
+    def test_correctly_rounded_claims_pass(self, cache, data_value, claim):
+        assert self._validate(cache, data_value, claim).valid is True
+
+    def test_decimals_are_extracted(self):
+        by_raw = {f.raw: f for f in _extract_facts("Up 45.2% to 1,234.50 from 7 (0.125 each)")}
+        assert by_raw["45.2%"].decimals == 1
+        assert by_raw["1,234.50"].decimals == 2
+        assert by_raw["7"].decimals == 0
+        assert by_raw["0.125"].decimals == 3
+        assert by_raw["0.125"].half_unit == pytest.approx(0.0005)
+
+
 # ---------------------------------------------------------------------------
 # Check 2: Data Stability
 # ---------------------------------------------------------------------------

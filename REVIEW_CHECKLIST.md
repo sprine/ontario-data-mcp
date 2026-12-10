@@ -76,7 +76,7 @@ Ground rules for every item:
 - [x] done — **B6 — Orphaned table blocks re-download forever** (`cache.py`
   `store_resource`). If the table exists without a metadata row,
   `CREATE TABLE` fails. Use `CREATE OR REPLACE TABLE`.
-- [ ] **B7 — `validate_result` passes false claims** (`validate_results.py`
+- [x] done — **B7 — `validate_result` passes false claims** (`validate_results.py`
   `_lookup_number`). `abs_tol=0.5` lets "45.2%" match `0.1`.
   Fix: tolerance derived from the precision of the claimed number (half a unit
   in its last stated decimal place) combined with the existing 0.5% relative

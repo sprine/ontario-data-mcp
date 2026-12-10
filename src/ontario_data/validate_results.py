@@ -43,6 +43,20 @@ class _ExtractedFact:
     raw: str
     value: float | str
     kind: str  # "percentage", "integer", "float", or "string"
+    decimals: int = 0  # decimal places the claim states (numbers only)
+
+    @property
+    def half_unit(self) -> float:
+        """Half a unit in the last stated decimal place: 0.05 for "45.2",
+        0.5 for "45". A claim is a rounded figure, so data within this
+        distance rounds to what was claimed."""
+        return 0.5 * 10 ** -self.decimals
+
+
+def _decimals(number_text: str) -> int:
+    """Count the decimal places written in a number ("1,234.50" -> 2)."""
+    _, _, fraction = number_text.partition(".")
+    return len(fraction)
 
 
 def _extract_facts(claim: str) -> list[_ExtractedFact]:
@@ -56,14 +70,18 @@ def _extract_facts(claim: str) -> list[_ExtractedFact]:
     # Pass 1: Percentages
     for m in _PERCENTAGE_RE.finditer(remaining):
         raw_num = m.group(1).replace(",", "")
-        facts.append(_ExtractedFact(raw=m.group(0), value=float(raw_num), kind="percentage"))
+        facts.append(_ExtractedFact(
+            raw=m.group(0), value=float(raw_num), kind="percentage", decimals=_decimals(raw_num),
+        ))
     remaining = _PERCENTAGE_RE.sub("", remaining)
 
     # Pass 2: Remaining numbers
     for m in _NUMBER_RE.finditer(remaining):
         raw_num = m.group(1).replace(",", "")
         if "." in m.group(1):
-            facts.append(_ExtractedFact(raw=m.group(1), value=float(raw_num), kind="float"))
+            facts.append(_ExtractedFact(
+                raw=m.group(1), value=float(raw_num), kind="float", decimals=_decimals(raw_num),
+            ))
         else:
             facts.append(_ExtractedFact(raw=m.group(1), value=int(raw_num), kind="integer"))
     remaining = _NUMBER_RE.sub("", remaining)
@@ -108,10 +126,20 @@ def _build_value_index(
     return index
 
 
+# Relative slack for display rounding of large values (0.5%).
+_REL_TOL = 0.005
+
+
 def _lookup_number(
-    value: float, index: dict[str, set[str]], is_integer: bool
+    value: float, index: dict[str, set[str]], is_integer: bool, abs_tol: float = 0.0
 ) -> tuple[bool, str | None]:
-    """Look up a numeric value in the index. Returns (found, column_name)."""
+    """Look up a numeric value in the index. Returns (found, column_name).
+
+    Integers must match exactly. Other numbers match within 0.5% of the value
+    or within *abs_tol*, whichever is larger. abs_tol is the precision of the
+    claim (see _ExtractedFact.half_unit), not a fixed amount: a flat 0.5 used
+    to let "0.55" match 0.1 and "45.2%" (0.452 as a fraction) match 0.1.
+    """
     for key, cols in index.items():
         if not key.startswith("num:"):
             continue
@@ -122,21 +150,25 @@ def _lookup_number(
                 return True, next(iter(cols))
         else:
             # Float tolerance per PEP 485
-            if math.isclose(data_val, value, rel_tol=0.005, abs_tol=0.5):
+            if math.isclose(data_val, value, rel_tol=_REL_TOL, abs_tol=abs_tol):
                 return True, next(iter(cols))
     return False, None
 
 
 def _lookup_percentage(
-    value: float, index: dict[str, set[str]]
+    value: float, index: dict[str, set[str]], half_unit: float = 0.0
 ) -> tuple[bool, str | None]:
-    """Look up a percentage in the index. Try both N and N/100."""
+    """Look up a percentage in the index. Try both N and N/100.
+
+    The tolerance is scaled with the value: half a unit of the claim's last
+    decimal for N, and a hundredth of that for the N/100 fraction.
+    """
     # Try the raw percentage value (e.g., 45.2)
-    found, col = _lookup_number(value, index, is_integer=False)
+    found, col = _lookup_number(value, index, is_integer=False, abs_tol=half_unit)
     if found:
         return True, col
     # Try as fraction (e.g., 0.452)
-    found, col = _lookup_number(value / 100, index, is_integer=False)
+    found, col = _lookup_number(value / 100, index, is_integer=False, abs_tol=half_unit / 100)
     if found:
         return True, col
     return False, None
@@ -191,11 +223,11 @@ def _check_claim_vs_results(
 
     for fact in facts:
         if fact.kind == "percentage":
-            ok, col = _lookup_percentage(fact.value, index)
+            ok, col = _lookup_percentage(fact.value, index, fact.half_unit)
         elif fact.kind == "integer":
             ok, col = _lookup_number(fact.value, index, is_integer=True)
         elif fact.kind == "float":
-            ok, col = _lookup_number(fact.value, index, is_integer=False)
+            ok, col = _lookup_number(fact.value, index, is_integer=False, abs_tol=fact.half_unit)
         else:  # string
             ok, col = _lookup_string(fact.value, index)
 
