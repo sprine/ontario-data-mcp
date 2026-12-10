@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import re
-import tomllib
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,6 +16,11 @@ from fastmcp import Client
 
 from ontario_data.portals import PORTALS
 from ontario_data.server import mcp
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # Python 3.10: pytest itself depends on the tomli backport there
+    import tomli as tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 _README = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -238,3 +243,43 @@ async def test_no_stale_version_disclaimer():
             f"README says '{m.group(0)}' but current version is {current}.\n"
             f"  Fix: remove or update the disclaimer in README.md"
         )
+
+
+# ---------------------------------------------------------------------------
+# CI workflow (T3)
+# ---------------------------------------------------------------------------
+
+def _ci_workflow() -> dict:
+    yaml = pytest.importorskip("yaml")
+    return yaml.safe_load((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
+
+
+def test_ci_runs_on_push_and_pull_request():
+    workflow = _ci_workflow()
+    # YAML 1.1 reads the bare key `on` as the boolean True.
+    triggers = workflow.get("on", workflow.get(True))
+    assert "push" in triggers
+    assert "pull_request" in triggers
+
+
+def test_ci_matrix_matches_supported_pythons():
+    """The CI matrix and the trove classifiers describe the same versions."""
+    workflow = _ci_workflow()
+    matrix = workflow["jobs"]["test"]["strategy"]["matrix"]["python-version"]
+    with open(ROOT / "pyproject.toml", "rb") as f:
+        classifiers = tomllib.load(f)["project"]["classifiers"]
+    declared = sorted(
+        c.rsplit(" :: ", 1)[1] for c in classifiers
+        if re.fullmatch(r"Programming Language :: Python :: 3\.\d+", c)
+    )
+    assert sorted(matrix) == declared
+    assert {"3.10", "3.11", "3.12", "3.13"} <= set(matrix)
+
+
+def test_ci_runs_ruff_and_pytest():
+    workflow = _ci_workflow()
+    commands = " ".join(
+        step.get("run", "") for job in workflow["jobs"].values() for step in job["steps"]
+    )
+    assert "ruff check" in commands
+    assert "pytest" in commands
