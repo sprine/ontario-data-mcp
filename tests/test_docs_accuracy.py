@@ -249,7 +249,10 @@ async def test_no_stale_version_disclaimer():
 # ---------------------------------------------------------------------------
 
 def _ci_workflow() -> dict:
-    yaml = pytest.importorskip("yaml")
+    # A plain import on purpose (PyYAML is a dev dependency): these tests must
+    # fail, not skip, if the parser is ever missing.
+    import yaml
+
     return yaml.safe_load((ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
 
 
@@ -286,7 +289,6 @@ def test_ci_runs_ruff_and_pytest():
 
 def test_ruff_is_clean():
     """T4: the tree stays lint-clean under the configuration in pyproject.toml."""
-    pytest.importorskip("ruff")
     import subprocess
 
     proc = subprocess.run(
