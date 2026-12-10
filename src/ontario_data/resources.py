@@ -4,6 +4,7 @@ import json
 
 from fastmcp import Context
 
+from ontario_data.cache import quote_identifier
 from ontario_data.portals import PORTALS
 from ontario_data.server import mcp
 from ontario_data.utils import get_lifespan_state, get_cache, get_deps, parse_portal_id, resolve_dataset
@@ -74,16 +75,24 @@ async def portal_stats(ctx: Context) -> str:
 async def schema_resource(table_name: str, ctx: Context) -> str:
     """Column schema, types, and sample values for a cached table."""
     cache = get_cache(ctx)
+    not_found = json.dumps({"error": f"Table '{table_name}' not found in cache."})
+
+    # table_name comes straight from the URI and these statements run on the
+    # trusted (unsandboxed) connection, so only names the cache itself
+    # recorded are accepted, and they are still quoted properly.
+    if not cache.is_cached_table(table_name):
+        return not_found
+    table = quote_identifier(table_name)
 
     # Get column info
     try:
-        columns = cache.execute_sql_dict(f'DESCRIBE "{table_name}"')
+        columns = cache.execute_sql_dict(f"DESCRIBE {table}")
     except Exception:
-        return json.dumps({"error": f"Table '{table_name}' not found in cache."})
+        return not_found
 
     # Get sample rows
     try:
-        samples = cache.execute_sql_dict(f'SELECT * FROM "{table_name}" LIMIT 3')
+        samples = cache.execute_sql_dict(f"SELECT * FROM {table} LIMIT 3")
     except Exception:
         samples = []
 

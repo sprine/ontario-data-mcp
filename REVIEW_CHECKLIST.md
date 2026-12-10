@@ -29,7 +29,7 @@ Ground rules for every item:
   and a single trailing semicolon must keep working.
   Accept: the three reproductions raise `InvalidQueryError` and leave data
   intact; existing `tests/test_sql_safety.py` still passes.
-- [ ] **S2 — SQL injection via `ontario://schema/{table_name}`** (`resources.py`).
+- [x] done — **S2 — SQL injection via `ontario://schema/{table_name}`** (`resources.py`).
   Table name is interpolated unescaped on the unsandboxed connection.
   Fix: only accept a name that exists in `_cache_metadata` (add a small
   `CacheManager` helper if needed) and quote identifiers through one shared

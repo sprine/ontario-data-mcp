@@ -25,6 +25,16 @@ class InvalidQueryError(Exception):
     pass
 
 
+def quote_identifier(name: Any) -> str:
+    """Quote a table or column name for interpolation into SQL.
+
+    Doubles embedded double quotes, so a name can never close the identifier
+    and start new SQL. Every identifier interpolated into a statement must go
+    through this helper — never write ``f'"{name}"'`` by hand.
+    """
+    return '"' + str(name).replace('"', '""') + '"'
+
+
 # Statement types user SQL may have. DuckDB's parser reports DESCRIBE, SHOW,
 # SUMMARIZE and the read-only PRAGMA table functions (table_info,
 # database_size, ...) as SELECT; a PRAGMA that changes a setting is SET or
@@ -438,6 +448,19 @@ class CacheManager:
                 "SELECT table_name FROM _cache_metadata WHERE resource_id = ?", [resource_id]
             ).fetchone()
             return result[0] if result else None
+
+    def is_cached_table(self, table_name: str) -> bool:
+        """True if *table_name* is a table this cache created for a resource.
+
+        Use it to vet a table name that comes from outside (e.g. a resource
+        URI) before it gets anywhere near SQL: internal tables such as
+        _cache_metadata and anything not recorded in the metadata are refused.
+        """
+        with self._connect() as conn:
+            result = conn.execute(
+                "SELECT 1 FROM _cache_metadata WHERE table_name = ?", [table_name]
+            ).fetchone()
+            return result is not None
 
     def list_cached(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
