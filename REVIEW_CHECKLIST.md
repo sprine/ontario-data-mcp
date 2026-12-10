@@ -156,7 +156,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
 - [x] done — **I5 — Rate limiting and retries.** Make the CKAN rate limiter safe under
   concurrent calls (lock); give ArcGIS search/show the same retry policy as the
   Downloads call and honour `ONTARIO_DATA_TIMEOUT`.
-- [ ] **I6 — Dataset metadata cache never refreshes.** `get_dataset_info`
+- [x] done — **I6 — Dataset metadata cache never refreshes.** `get_dataset_info`
   always stores the metadata it just fetched; the `ontario://dataset/…`
   resource treats cached entries older than 24 h as missing.
 - [ ] **I7 — Portal errors silently dropped** in `list_organizations`,

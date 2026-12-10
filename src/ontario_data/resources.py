@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 
 import duckdb
 from fastmcp import Context
@@ -26,12 +27,21 @@ async def cache_index(ctx: Context) -> str:
     }, indent=2)
 
 
+# Portals update metadata (resources, "last modified") without notice, so a
+# cached copy is only trusted for a day.
+DATASET_METADATA_MAX_AGE = timedelta(hours=24)
+
+
 @mcp.resource("ontario://dataset/{dataset_id}")
 async def dataset_metadata(dataset_id: str, ctx: Context) -> str:
-    """Full metadata for a specific dataset (supports prefixed IDs like toronto:abc)."""
+    """Full metadata for a specific dataset (supports prefixed IDs like toronto:abc).
+
+    Served from the local cache when the cached copy is under 24 hours old;
+    otherwise fetched from the portal again and re-cached.
+    """
     cache = get_cache(ctx)
     _, bare_id = parse_portal_id(dataset_id, set(PORTALS.keys()))
-    meta = await asyncio.to_thread(cache.get_dataset_metadata, bare_id)
+    meta = await asyncio.to_thread(cache.get_dataset_metadata, bare_id, DATASET_METADATA_MAX_AGE)
     if not meta:
         _, _, meta = await resolve_dataset(ctx, dataset_id)
         canonical_id = meta.get("id", bare_id)

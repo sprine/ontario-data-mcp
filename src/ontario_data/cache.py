@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager, suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import duckdb
@@ -822,14 +822,25 @@ class CacheManager:
 
         self._with_retry(_do)
 
-    def get_dataset_metadata(self, dataset_id: str) -> dict[str, Any] | None:
+    def get_dataset_metadata(
+        self, dataset_id: str, max_age: timedelta | None = None,
+    ) -> dict[str, Any] | None:
+        """Cached metadata for a dataset, or None.
+
+        With *max_age*, an entry cached longer ago than that (or with no
+        cached_at at all) counts as missing, so the caller fetches it again.
+        """
         with self._connect() as conn:
             result = conn.execute(
-                "SELECT metadata FROM _dataset_metadata WHERE dataset_id = ?", [dataset_id]
+                "SELECT metadata, cached_at FROM _dataset_metadata WHERE dataset_id = ?", [dataset_id]
             ).fetchone()
-            if result:
-                return json.loads(result[0])
+        if not result:
             return None
+        metadata, cached_at = result
+        # cached_at is naive UTC (see utc_timestamp).
+        if max_age is not None and (cached_at is None or utc_timestamp() - cached_at > max_age):
+            return None
+        return json.loads(metadata)
 
     def execute_sql(self, sql: str, params=None) -> list[tuple]:
         """Execute SQL without validation and return raw tuples.
