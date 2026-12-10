@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 
 from ontario_data.cache import CacheManager
-from ontario_data.staleness import compute_expires_at, get_staleness_info
+from ontario_data.staleness import compute_expires_at, get_staleness_info, staleness_from_timestamps
 
 
 class TestComputeExpiresAt:
@@ -101,3 +101,35 @@ class TestGetStalenessInfo:
         assert info["resource_id"] == "r1"
         assert info["is_stale"] is False
         assert info["age_hours"] >= 0
+
+
+class TestStalenessFromTimestamps:
+    NOW = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+    @staticmethod
+    def _naive(*args):
+        """A naive datetime, as DuckDB returns for TIMESTAMP columns."""
+        return datetime(*args, tzinfo=timezone.utc).replace(tzinfo=None)
+
+    def test_naive_timestamps_are_utc(self):
+        info = staleness_from_timestamps(
+            self._naive(2024, 6, 1, 6, 0), self._naive(2024, 6, 1, 11, 0), now=self.NOW,
+        )
+        assert info["is_stale"] is True
+        assert info["age_hours"] == 6.0
+
+    def test_aware_timestamps(self):
+        info = staleness_from_timestamps(
+            datetime(2024, 5, 31, 12, 0, tzinfo=timezone.utc),
+            datetime(2024, 6, 2, tzinfo=timezone.utc),
+            now=self.NOW,
+        )
+        assert info["is_stale"] is False
+        assert info["age_hours"] == 24.0
+
+    def test_missing_expiry_defaults_to_30_days(self):
+        assert staleness_from_timestamps(self._naive(2024, 5, 15), None, now=self.NOW)["is_stale"] is False
+        assert staleness_from_timestamps(self._naive(2024, 4, 1), None, now=self.NOW)["is_stale"] is True
+
+    def test_no_download_time(self):
+        assert staleness_from_timestamps(None, None) is None

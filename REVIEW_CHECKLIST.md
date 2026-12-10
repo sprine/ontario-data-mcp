@@ -85,7 +85,7 @@ Ground rules for every item:
   Accept: "45.2%" vs `0.1` and "0.55" vs `0.1` do not pass; "45.2%" vs
   `0.4519` and vs `45.2` still pass; existing tests pass or are corrected only
   where they encoded the lax behaviour (call each such change out).
-- [ ] **B8 — Staleness line in `query_cached` is silently dropped**
+- [x] done — **B8 — Staleness line in `query_cached` is silently dropped**
   (`tools/querying.py`). Aware `now` compared with DuckDB's naive `expires_at`
   raises `TypeError`, which is swallowed. Treat naive as UTC (reuse
   `staleness.py` logic rather than duplicating it).

@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime, timezone
 from typing import Any
 
 from fastmcp import Context
@@ -46,6 +45,7 @@ logger = logging.getLogger("ontario_data.querying")
 from ontario_data.cache import InvalidQueryError, quote_identifier, strip_trailing_semicolons
 from ontario_data.formatting import format_records
 from ontario_data.server import READONLY, mcp
+from ontario_data.staleness import staleness_from_timestamps
 from ontario_data.utils import (
     get_lifespan_state,
     arcgis_guard,
@@ -313,13 +313,14 @@ async def query_cached(
                 table_metas = cache.get_tables_metadata(table_names_in_sql)
                 for tm in table_metas:
                     downloaded = str(tm["downloaded_at"]).split(".")[0] if tm["downloaded_at"] else "unknown"
-                    expires = tm.get("expires_at")
-                    if expires:
-                        now = datetime.now(timezone.utc)
-                        is_stale = now > expires if hasattr(expires, '__gt__') else False
-                        status = "**stale**" if is_stale else "fresh"
-                    else:
+                    # DuckDB returns naive (UTC) timestamps; comparing them
+                    # with an aware "now" here used to raise TypeError, which
+                    # the except below swallowed along with the whole line.
+                    staleness = staleness_from_timestamps(tm["downloaded_at"], tm.get("expires_at"))
+                    if staleness is None:
                         status = "unknown"
+                    else:
+                        status = "**stale**" if staleness["is_stale"] else "fresh"
                     parts.append(
                         f"\n**Source:** `{tm['table_name']}` | "
                         f"Resource: `{tm['resource_id']}` | "

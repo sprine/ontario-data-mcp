@@ -442,6 +442,31 @@ class TestQueryCachedProvenance:
         assert "test-r1" in text
         assert "Downloaded:" in text
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("days, expected", [(30, "Status: fresh"), (-1, "Status: **stale**")])
+    async def test_status_reflects_expiry(self, populated_cache, days, expected):
+        """B8: with expires_at set (as download_resource always does) the
+        aware/naive comparison raised TypeError and the Source line vanished."""
+        from datetime import datetime, timedelta, timezone
+
+        from ontario_data.tools.querying import query_cached
+
+        populated_cache.update_expires_at("test-r1", datetime.now(timezone.utc) + timedelta(days=days))
+        ctx = make_mock_context(populated_cache)
+        result = await query_cached(sql='SELECT * FROM "ds_test_data_test_r1" LIMIT 2', ctx=ctx)
+        text = result.content[0].text
+        assert "**Source:** `ds_test_data_test_r1`" in text
+        assert expected in text
+
+    @pytest.mark.asyncio
+    async def test_status_without_expiry_uses_default_window(self, populated_cache):
+        from ontario_data.tools.querying import query_cached
+
+        ctx = make_mock_context(populated_cache)
+        result = await query_cached(sql='SELECT * FROM "ds_test_data_test_r1" LIMIT 2', ctx=ctx)
+        # No expires_at recorded: same 30-day default as cache_info.
+        assert "Status: fresh" in result.content[0].text
+
 
 class TestProfileDataAutoCast:
     """Tests that profile_data works correctly with auto-cast numeric columns."""

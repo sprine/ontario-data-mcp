@@ -58,23 +58,22 @@ def compute_expires_at(downloaded_at: datetime, update_frequency: str | None) ->
     return downloaded_at + timedelta(days=days)
 
 
-def get_staleness_info(cache: CacheManager, resource_id: str) -> dict | None:
-    """Get staleness information for a cached resource.
+def staleness_from_timestamps(
+    downloaded_at: datetime | None,
+    expires_at: datetime | None,
+    now: datetime | None = None,
+) -> dict | None:
+    """Staleness verdict for a cache entry from its two timestamps.
 
-    Returns None if the resource is not cached.
+    The single place that compares cache timestamps with the clock. DuckDB
+    hands TIMESTAMP values back as naive datetimes (stored as UTC); they are
+    made aware here before any comparison. A missing expires_at defaults to
+    30 days after download. Returns None when there is no download time.
     """
-    meta = cache.get_resource_meta(resource_id)
-    if meta is None:
-        return None
-
-    downloaded_at = meta["downloaded_at"]
-    expires_at = meta["expires_at"]
-
     if downloaded_at is None:
         return None
 
-    # Ensure timezone-aware comparison
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     downloaded_at = as_utc(downloaded_at)
 
     if expires_at is None:
@@ -84,9 +83,23 @@ def get_staleness_info(cache: CacheManager, resource_id: str) -> dict | None:
     expires_at = as_utc(expires_at)
 
     return {
-        "resource_id": resource_id,
         "downloaded_at": str(downloaded_at),
         "expires_at": str(expires_at),
         "is_stale": now > expires_at,
         "age_hours": round((now - downloaded_at).total_seconds() / 3600, 1),
     }
+
+
+def get_staleness_info(cache: CacheManager, resource_id: str) -> dict | None:
+    """Get staleness information for a cached resource.
+
+    Returns None if the resource is not cached.
+    """
+    meta = cache.get_resource_meta(resource_id)
+    if meta is None:
+        return None
+
+    info = staleness_from_timestamps(meta["downloaded_at"], meta["expires_at"])
+    if info is None:
+        return None
+    return {"resource_id": resource_id, **info}
