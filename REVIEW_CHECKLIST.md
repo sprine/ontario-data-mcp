@@ -44,7 +44,7 @@ Ground rules for every item:
   Fix: refuse anything but `http`/`https` with a clear error. (Host
   allow-listing is out of scope — portals legitimately link to third-party
   hosts.)
-- [ ] **B1 — `check_freshness` crashes on timezone-less timestamps**
+- [x] done — **B1 — `check_freshness` crashes on timezone-less timestamps**
   (`tools/quality.py`). Treat naive timestamps as UTC. Also normalise the
   frequency lookup the same way `compute_expires_at` does (lower/strip).
 - [ ] **B2 — `search_datasets` with an empty query crashes**

@@ -35,7 +35,7 @@ from fastmcp import Context
 logger = logging.getLogger("ontario_data.quality")
 
 from ontario_data.server import READONLY, mcp
-from ontario_data.staleness import FREQUENCY_DAYS
+from ontario_data.staleness import expected_update_days, parse_timestamp
 from ontario_data.formatting import md_response
 from ontario_data.utils import (
     get_cache,
@@ -60,14 +60,15 @@ async def check_freshness(
     frequency = ds.get("update_frequency", "unknown")
     current_as_of = ds.get("current_as_of", "")
 
-    try:
-        modified_dt = datetime.fromisoformat(last_modified.replace("Z", "+00:00"))
-        now = datetime.now(timezone.utc)
-        days_since_update = (now - modified_dt).days
-    except (ValueError, AttributeError):
+    # CKAN's metadata_modified has no UTC offset ("2024-01-15T10:30:00.123456");
+    # parse_timestamp reads such naive values as UTC.
+    modified_dt = parse_timestamp(last_modified)
+    if modified_dt is not None:
+        days_since_update = (datetime.now(timezone.utc) - modified_dt).days
+    else:
         days_since_update = None
 
-    expected = FREQUENCY_DAYS.get(frequency)
+    expected = expected_update_days(frequency)
     is_stale = days_since_update > expected if (days_since_update is not None and expected) else None
 
     resource_freshness = []
