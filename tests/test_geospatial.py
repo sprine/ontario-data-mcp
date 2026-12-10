@@ -229,3 +229,100 @@ class TestRefreshGeoTables:
             out = await retrieval.download_for_table(client, "r1", "ds_ontario_x_r1", MagicMock(), arcgis=False)
         assert out == ("df", {}, {})
         tabular.assert_awaited_once()
+
+
+class TestReprojection:
+    """U5: spatial_query assumes lon/lat; projected sources must be converted."""
+
+    @staticmethod
+    def _utm_frame():
+        import geopandas as gpd
+        from shapely.geometry import Point
+
+        lonlat = gpd.GeoDataFrame(
+            {"name": ["Toronto", "Ottawa"]},
+            geometry=[Point(*TORONTO), Point(*OTTAWA)],
+            crs="EPSG:4326",
+        )
+        return lonlat.to_crs(epsg=26917)  # NAD83 / UTM zone 17N, metres
+
+    def test_projected_frame_is_reprojected(self):
+        utm = self._utm_frame()
+        assert utm.geometry.x.min() > 100_000  # really in metres
+
+        df = geospatial._geo_frame_to_table(utm)
+        geo = df.attrs["geo"]
+
+        assert geo["original_crs"] == "EPSG:26917"
+        assert geo["crs"] == "EPSG:4326"
+        assert geo["warning"] is None
+        assert set(df["crs"]) == {"EPSG:4326"}
+        assert geo["bounds"]["minx"] == pytest.approx(TORONTO[0], abs=1e-4)
+        assert geo["bounds"]["maxy"] == pytest.approx(OTTAWA[1], abs=1e-4)
+        from shapely import wkt
+
+        toronto = wkt.loads(df.loc[df["name"] == "Toronto", "geometry_wkt"].iloc[0])
+        assert (toronto.x, toronto.y) == pytest.approx(TORONTO, abs=1e-4)
+
+    @pytest.mark.parametrize("crs", ["EPSG:4326", "OGC:CRS84"])
+    def test_lon_lat_frame_is_left_alone(self, crs):
+        import geopandas as gpd
+        from shapely.geometry import Point
+
+        gdf = gpd.GeoDataFrame({"name": ["Toronto"]}, geometry=[Point(*TORONTO)], crs=crs)
+        df = geospatial._geo_frame_to_table(gdf)
+        assert df["geometry_wkt"].iloc[0] == Point(*TORONTO).wkt
+        assert df.attrs["geo"]["original_crs"] == crs
+        assert df.attrs["geo"]["crs"] == "EPSG:4326"
+        assert df.attrs["geo"]["warning"] is None
+
+    def test_unknown_crs_warns_and_keeps_coordinates(self):
+        import geopandas as gpd
+        from shapely.geometry import Point
+
+        gdf = gpd.GeoDataFrame({"name": ["Toronto"]}, geometry=[Point(*TORONTO)])
+        df = geospatial._geo_frame_to_table(gdf)
+        geo = df.attrs["geo"]
+        assert df["geometry_wkt"].iloc[0] == Point(*TORONTO).wkt
+        assert "crs" not in df.columns
+        assert geo["crs"] is None and geo["original_crs"] is None
+        assert "no coordinate reference system" in geo["warning"]
+        assert "projected" not in geo["warning"]
+
+    def test_unknown_crs_with_projected_looking_values_says_so(self):
+        import geopandas as gpd
+        from shapely.geometry import Point
+
+        gdf = gpd.GeoDataFrame({"name": ["x"]}, geometry=[Point(630_000, 4_833_000)])
+        warning = geospatial._geo_frame_to_table(gdf).attrs["geo"]["warning"]
+        assert "almost certainly in a projected CRS" in warning
+
+    @pytest.mark.asyncio
+    async def test_load_geodata_reports_original_crs(self, cache):
+        utm = self._utm_frame()
+        ctx = make_ctx(cache, ckan_client_for("SHP"))
+        fetch = patch.object(geospatial, "fetch_bounded", AsyncMock(return_value=b"PK\x03\x04"))
+        parse = patch.object(geospatial, "_parse_geo_bytes", lambda content, fmt: utm)
+        with fetch, parse:
+            result = await geospatial.load_geodata(resource_id="ontario:res-0001", ctx=ctx)
+
+        assert "**crs:** EPSG:4326" in result
+        assert "**original_crs:** EPSG:26917" in result
+        assert "warning" not in result
+        table = cache.get_table_name("res-0001")
+        wkts = [r[0] for r in cache.execute_sql(f'SELECT geometry_wkt FROM "{table}" ORDER BY name')]
+        assert wkts[1].startswith("POINT (-79.38")
+
+    @pytest.mark.asyncio
+    async def test_load_geodata_warns_when_crs_unknown(self, cache):
+        import geopandas as gpd
+        from shapely.geometry import Point
+
+        gdf = gpd.GeoDataFrame({"name": ["Toronto"]}, geometry=[Point(*TORONTO)])
+        ctx = make_ctx(cache, ckan_client_for("SHP"))
+        fetch = patch.object(geospatial, "fetch_bounded", AsyncMock(return_value=b"PK\x03\x04"))
+        parse = patch.object(geospatial, "_parse_geo_bytes", lambda content, fmt: gdf)
+        with fetch, parse:
+            result = await geospatial.load_geodata(resource_id="ontario:res-0001", ctx=ctx)
+        assert result.splitlines()[0].startswith("- **warning:** **The source has no coordinate reference system")
+        assert "**original_crs:** None" in result

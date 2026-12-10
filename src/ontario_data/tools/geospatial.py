@@ -10,7 +10,7 @@ Why separate from the main retrieval/query tools?
   ``download_resource`` because: (1) it requires geopandas which may not be
   installed, (2) it uses a different table prefix (geo_ vs ds_) so spatial tables
   are distinguishable in cache listings, (3) it has different format handling
-  (ZIP extraction, coordinate validation). Merging into download_resource would
+  (ZIP extraction, reprojection to EPSG:4326). Merging into download_resource would
   make that tool conditionally depend on geopandas and add spatial branching to
   a tool that non-spatial users never need.
 - ``spatial_query`` — runs point-in-polygon, bounding-box, and radius queries
@@ -125,15 +125,52 @@ def _parse_geo_bytes(content: bytes, fmt: str):
     raise ValueError(f"Unsupported geospatial format: {fmt}")
 
 
+def _to_lon_lat(gdf):
+    """Reproject a GeoDataFrame to EPSG:4326 (longitude/latitude) if needed.
+
+    spatial_query takes latitude/longitude and compares them with the stored
+    coordinates directly, so everything in the cache must be lon/lat. Ontario
+    shapefiles are very often in a projected CRS (UTM, MTM, Lambert) whose
+    coordinates are metres.
+
+    Returns ``(gdf, original_crs, warning)``. With no CRS information the
+    data is left as it is and a warning says so.
+    """
+    crs = getattr(gdf, "crs", None)
+    if crs is None:
+        warning = (
+            "The source has no coordinate reference system information. "
+            "Coordinates were stored unchanged and are assumed to be "
+            "longitude/latitude (EPSG:4326); spatial_query results are wrong if they are not."
+        )
+        if "geometry" in gdf.columns and len(gdf):
+            minx, miny, maxx, maxy = gdf.total_bounds
+            if not (-180 <= minx <= maxx <= 180 and -90 <= miny <= maxy <= 90):
+                warning += (
+                    " The coordinate values are outside the longitude/latitude range, "
+                    "so this data is almost certainly in a projected CRS."
+                )
+        return gdf, None, warning
+
+    original = crs.to_string()
+    # OGC:CRS84 is WGS 84 in lon/lat order — what EPSG:4326 means here too.
+    if crs.to_epsg() == 4326 or original.upper() == "OGC:CRS84":
+        return gdf, original, None
+    return gdf.to_crs(epsg=4326), original, None
+
+
 def _geo_frame_to_table(gdf):
     """Turn a GeoDataFrame into the plain DataFrame stored in DuckDB.
 
+    Coordinates are reprojected to EPSG:4326 first (see _to_lon_lat).
     Geometry becomes WKT text (geometry_wkt) plus geometry_type and crs
-    columns. Summary facts for the tool response go in ``df.attrs["geo"]``.
+    columns. Summary facts for the tool response go in ``df.attrs["geo"]``:
+    bounds, crs (as stored), original_crs (as published) and any warning.
     """
     import pandas as pd
 
-    crs = str(gdf.crs) if getattr(gdf, "crs", None) else None
+    gdf, original_crs, warning = _to_lon_lat(gdf)
+    crs = "EPSG:4326" if original_crs else None
     df = gdf.copy()
     bounds = None
     if "geometry" in df.columns:
@@ -145,7 +182,12 @@ def _geo_frame_to_table(gdf):
         bounds = {"minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy}
         df = df.drop(columns=["geometry"])
     df = pd.DataFrame(df)
-    df.attrs["geo"] = {"bounds": bounds, "crs": crs}
+    df.attrs["geo"] = {
+        "bounds": bounds,
+        "crs": crs,
+        "original_crs": original_crs,
+        "warning": warning,
+    }
     return df
 
 
@@ -177,6 +219,10 @@ async def load_geodata(
     ctx: Context = None,
 ) -> str:
     """Download and cache a geospatial resource (SHP, KML, GeoJSON) into DuckDB with spatial support.
+
+    Coordinates are reprojected to longitude/latitude (EPSG:4326) so that
+    spatial_query works; the response reports the original CRS, and warns when
+    the source declares none.
 
     Args:
         resource_id: Prefixed resource ID (e.g. "toronto:abc123") or bare ID
@@ -224,6 +270,7 @@ async def load_geodata(
     await ctx.report_progress(100, 100, "Done")
 
     return md_response(
+        **({"warning": f"**{geo['warning']}**"} if geo.get("warning") else {}),
         status="loaded",
         table_name=table_name,
         row_count=len(df),
@@ -231,6 +278,7 @@ async def load_geodata(
         geometry_types=df["geometry_type"].unique().tolist() if "geometry_type" in df.columns else [],
         bounds=geo.get("bounds"),
         crs=geo.get("crs"),
+        original_crs=geo.get("original_crs"),
         hint=f"Query with: SELECT * FROM {quote_identifier(table_name)} LIMIT 10",
     )
 

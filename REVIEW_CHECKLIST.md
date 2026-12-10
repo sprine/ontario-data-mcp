@@ -118,7 +118,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
 - [x] done — **U4 — `refresh_cache` breaks `geo_` tables** (`tools/retrieval.py`).
   Fix: factor the fetch+parse part of `load_geodata` into a reusable function
   and have `refresh_cache` (tool and CLI) route `geo_` tables through it.
-- [ ] **U5 — `load_geodata` never reprojects** (`tools/geospatial.py`).
+- [x] done — **U5 — `load_geodata` never reprojects** (`tools/geospatial.py`).
   `spatial_query` assumes lon/lat. Reproject to EPSG:4326 when a CRS is known
   and differs; record the original CRS in the response; warn when CRS is
   unknown.

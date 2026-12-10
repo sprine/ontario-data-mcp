@@ -200,7 +200,7 @@ All searches fan out to every portal by default — no need to select a portal. 
 
 | Tool | Description |
 |------|-------------|
-| `load_geodata` | Cache a geospatial resource (SHP, KML, GeoJSON) into DuckDB |
+| `load_geodata` | Cache a geospatial resource (SHP, KML, GeoJSON) into DuckDB, reprojected to longitude/latitude (EPSG:4326) |
 | `spatial_query` | Run spatial queries against cached geospatial data |
 | `list_geo_datasets` | Find datasets containing geospatial resources (CKAN portals only) |
 
