@@ -103,7 +103,10 @@ class TestGetResourceSchemaArcGIS:
     async def test_structured_content_satisfies_output_schema(self, make_portal_context):
         import jsonschema
 
-        from ontario_data.tools.metadata import _RESOURCE_SCHEMA_OUTPUT_SCHEMA, get_resource_schema
+        from ontario_data.tools.metadata import (
+            _RESOURCE_SCHEMA_OUTPUT_SCHEMA,
+            get_resource_schema,
+        )
 
         ctx = make_portal_context(portal_clients={"ottawa": AsyncMock()})
         result = await get_resource_schema(resource_id="ottawa:abc123_0", ctx=ctx)
