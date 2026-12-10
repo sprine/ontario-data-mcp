@@ -159,7 +159,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
 - [x] done — **I6 — Dataset metadata cache never refreshes.** `get_dataset_info`
   always stores the metadata it just fetched; the `ontario://dataset/…`
   resource treats cached entries older than 24 h as missing.
-- [ ] **I7 — Portal errors silently dropped** in `list_organizations`,
+- [x] done — **I7 — Portal errors silently dropped** in `list_organizations`,
   `list_topics`, `list_geo_datasets`. Report skipped portals like
   `search_datasets` does.
 - [ ] **I8 — Small items.**

@@ -45,7 +45,7 @@ import duckdb
 from fastmcp import Context
 
 from ontario_data.cache import quote_identifier
-from ontario_data.formatting import format_records, md_response
+from ontario_data.formatting import format_records, format_skipped_portals, md_response
 from ontario_data.server import READONLY, mcp
 from ontario_data.utils import (
     MAX_DOWNLOAD_BYTES,
@@ -449,7 +449,7 @@ async def list_geo_datasets(
 
     Only CKAN portals (Ontario, Toronto) are searched: the lookup filters on
     resource format, which ArcGIS Hub portals cannot do. The response says
-    which portals were searched.
+    which portals were searched, and names any CKAN portal that failed.
 
     Args:
         format_filter: Filter to specific format: "SHP", "KML", "GEOJSON", or None for all
@@ -489,12 +489,16 @@ async def list_geo_datasets(
     all_datasets = []
     searched = []
     not_searched = []
+    skipped = []
     for portal_key, result, error in raw:
         if error is None:
             searched.append(portal_key)
             all_datasets.extend(result or [])
         elif is_arcgis_portal(ctx, portal_key):
             not_searched.append(portal_key)
+        else:
+            # A CKAN portal that failed: say so, or the list looks complete.
+            skipped.append({"portal": portal_key, "portal_name": configs[portal_key].name, "reason": error})
 
     ckan_names = ", ".join(configs[k].name for k in searched) or "none"
     note = f"Searched CKAN portals only ({ckan_names})."
@@ -505,4 +509,5 @@ async def list_geo_datasets(
             f"portal parameter to browse them."
         )
 
-    return md_response(total=len(all_datasets), searched=note, datasets=all_datasets[:limit])
+    text = md_response(total=len(all_datasets), searched=note, datasets=all_datasets[:limit])
+    return text + ("\n" + format_skipped_portals(skipped) if skipped else "")

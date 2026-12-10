@@ -432,3 +432,85 @@ class TestListGeoDatasetsPortals:
         assert "**total:** 0" in result
         assert "ArcGIS Hub portals (ottawa) cannot be filtered" in result
         ottawa.package_search.assert_not_called()
+
+
+class TestSkippedPortalsAreReported:
+    """I7: a portal that fails must be named, not silently left out."""
+
+    def _all_clients(self):
+        import httpx
+
+        def ok_ckan(tag):
+            c = AsyncMock()
+            c.organization_list.return_value = [{"name": f"org-{tag}", "title": f"Org {tag}", "package_count": 3}]
+            c.tag_list.return_value = [{"name": f"tag-{tag}", "count": 2}]
+            c.package_search.return_value = {
+                "count": 1,
+                "results": [{
+                    "id": f"geo-{tag}", "title": "Geo", "organization": {"title": "Org"},
+                    "resources": [{"id": "r1", "name": "s", "format": "SHP", "size": 1}],
+                }],
+            }
+            return c
+
+        broken = AsyncMock()
+        error = httpx.ConnectError("connection refused")
+        broken.organization_list.side_effect = error
+        broken.tag_list.side_effect = error
+        broken.package_search.side_effect = error
+
+        arcgis = {}
+        for key in ("ottawa", "waterloo", "kitchener", "region-waterloo"):
+            c = AsyncMock()
+            c.organization_list.return_value = [{"name": key, "title": key, "package_count": 1}]
+            c.tag_list.return_value = []
+            arcgis[key] = c
+        return {"ontario": ok_ckan("on"), "toronto": broken, **arcgis}
+
+    async def test_list_organizations(self, make_portal_context):
+        from ontario_data.tools.discovery import list_organizations
+
+        result = await list_organizations(ctx=make_portal_context(portal_clients=self._all_clients()))
+
+        assert "org-on" in result
+        assert "*Skipped Toronto Open Data:*" in result
+        assert "connection refused" in result
+        assert result.count("*Skipped") == 1
+
+    async def test_list_topics(self, make_portal_context):
+        from ontario_data.tools.discovery import list_topics
+
+        result = await list_topics(ctx=make_portal_context(portal_clients=self._all_clients()))
+
+        assert "tag-on" in result
+        assert "*Skipped Toronto Open Data:*" in result
+        assert result.count("*Skipped") == 1
+
+    async def test_list_geo_datasets(self, make_portal_context):
+        from ontario_data.tools.geospatial import list_geo_datasets
+
+        result = await list_geo_datasets(ctx=make_portal_context(portal_clients=self._all_clients()))
+
+        assert "ontario:geo-on" in result
+        assert "Searched CKAN portals only (Ontario Open Data)." in result
+        assert "*Skipped Toronto Open Data:*" in result
+        # ArcGIS portals are explained in the note, not listed as failures.
+        assert result.count("*Skipped") == 1
+
+    async def test_single_failing_portal(self, make_portal_context):
+        from ontario_data.tools.discovery import list_organizations
+
+        clients = {"toronto": self._all_clients()["toronto"]}
+        result = await list_organizations(portal="toronto", ctx=make_portal_context(portal_clients=clients))
+
+        assert "*Skipped Toronto Open Data:*" in result
+
+    async def test_nothing_skipped_adds_nothing(self, make_portal_context):
+        from ontario_data.tools.discovery import list_organizations, list_topics
+
+        clients = self._all_clients()
+        clients["toronto"] = clients["ontario"]
+        ctx = make_portal_context(portal_clients=clients)
+
+        assert "Skipped" not in await list_organizations(ctx=ctx)
+        assert "Skipped" not in await list_topics(ctx=ctx)

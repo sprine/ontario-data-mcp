@@ -30,7 +30,7 @@ import logging
 
 from fastmcp import Context
 
-from ontario_data.formatting import format_search_results, md_response
+from ontario_data.formatting import format_search_results, format_skipped_portals, md_response
 from ontario_data.server import READONLY, mcp
 from ontario_data.utils import (
     FiltersNotSupportedError,
@@ -149,6 +149,18 @@ async def search_datasets(
     )
 
 
+def _with_skipped(text: str, ctx: Context, raw: list[tuple]) -> str:
+    """Append a "Skipped <portal>: <reason>" line for every portal in a
+    fan_out result that failed, as search_datasets does."""
+    configs = get_lifespan_state(ctx)["portal_configs"]
+    skipped = [
+        {"portal": key, "portal_name": configs[key].name, "reason": error}
+        for key, _, error in raw
+        if error
+    ]
+    return text + ("\n" + format_skipped_portals(skipped) if skipped else "")
+
+
 @mcp.tool(annotations=READONLY)
 async def list_organizations(
     include_counts: bool = True,
@@ -156,6 +168,8 @@ async def list_organizations(
     ctx: Context = None,
 ) -> str:
     """List government ministries and organizations with dataset counts across all portals.
+
+    Portals that could not be reached are named at the end as skipped.
 
     Args:
         include_counts: Include dataset counts per organization
@@ -182,7 +196,7 @@ async def list_organizations(
     for _, result, error in raw:
         if result and not error:
             all_orgs.extend(result)
-    return md_response(organizations=all_orgs)
+    return _with_skipped(md_response(organizations=all_orgs), ctx, raw)
 
 
 @mcp.tool(annotations=READONLY)
@@ -193,6 +207,8 @@ async def list_topics(
     ctx: Context = None,
 ) -> str:
     """List top tags/topics used across data portals, ranked by dataset count.
+
+    Portals that could not be reached are named at the end as skipped.
 
     Args:
         query: Optional filter to match tag names
@@ -219,7 +235,7 @@ async def list_topics(
     all_tags = all_tags[:limit]
 
     note = f"Showing top {len(all_tags)} of {total} tags" if total > limit else f"{total} tags"
-    return md_response(summary=note, topics=all_tags)
+    return _with_skipped(md_response(summary=note, topics=all_tags), ctx, raw)
 
 
 @mcp.tool(annotations=READONLY)

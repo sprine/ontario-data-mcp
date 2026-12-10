@@ -121,6 +121,16 @@ def format_records(
     return "\n".join(parts)
 
 
+def format_skipped_portals(skipped: list[dict]) -> str:
+    """One "*Skipped <portal>:* <reason>" line per portal that could not be
+    queried, so a partial answer is never mistaken for a complete one.
+
+    Each entry has "portal_name" and "reason". Returns "" when nothing was
+    skipped.
+    """
+    return "\n".join(f"\n*Skipped {skip['portal_name']}:* {skip['reason']}" for skip in skipped)
+
+
 def format_search_results(
     query: str,
     portals_searched: int,
@@ -155,8 +165,8 @@ def format_search_results(
                 line += f" — {org}"
             parts.append(line)
 
-    for skip in skipped:
-        parts.append(f"\n*Skipped {skip['portal_name']}:* {skip['reason']}")
+    if skipped:
+        parts.append(format_skipped_portals(skipped))
 
     if not results and not skipped:
         parts.append("\nNo results found.")
