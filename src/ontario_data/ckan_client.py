@@ -168,11 +168,23 @@ class CKANClient:
         sort: str | None = None,
         page_size: int = 1000,
     ) -> dict[str, Any]:
-        """Auto-paginate datastore_search until all records are collected."""
+        """Auto-paginate datastore_search until all records are collected.
+
+        Returns ``{"records", "fields", "total", "truncated"}``. ``truncated``
+        is True when the result is known or suspected to be incomplete: the
+        MAX_RECORDS cap was reached with more rows available, or the portal
+        stopped returning rows before its own ``total`` was reached. Callers
+        must tell the user — a silently shortened table gives wrong answers.
+
+        ``total`` is the portal's figure when it reports one. Some responses
+        carry no ``total``; paging then continues until a short page, and the
+        number of rows fetched is reported as the total.
+        """
         all_records = []
         result_fields = None
         offset = 0
         total = None
+        truncated = False
         while True:
             result = await self.datastore_search(
                 resource_id=resource_id,
@@ -184,22 +196,33 @@ class CKANClient:
             )
             if result_fields is None:
                 result_fields = result.get("fields", [])
-            if total is None:
-                total = result.get("total", 0)
+            if total is None and isinstance(result.get("total"), int):
+                total = result["total"]
             records = result.get("records", [])
-            if not records:
-                break
             all_records.extend(records)
+            if total is not None and len(all_records) >= total:
+                break
+            if len(records) < page_size:
+                # Last page. If the portal promised more rows than it
+                # delivered, the copy is incomplete.
+                truncated = total is not None and len(all_records) < total
+                break
             if len(all_records) >= self.MAX_RECORDS:
+                # More may follow (the page was full and the total, if known,
+                # has not been reached), but we stop here.
+                truncated = True
                 logger.warning(
                     "datastore_search_all hit %d record cap for resource %s (total: %s)",
                     self.MAX_RECORDS, resource_id, total,
                 )
                 break
-            if len(all_records) >= total:
-                break
             offset += page_size
-        return {"records": all_records, "fields": result_fields, "total": total}
+        return {
+            "records": all_records,
+            "fields": result_fields,
+            "total": total if total is not None else len(all_records),
+            "truncated": truncated,
+        }
 
     async def datastore_sql(self, sql: str) -> dict[str, Any]:
         return await self._request("datastore_search_sql", {"sql": sql})

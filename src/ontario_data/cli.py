@@ -160,6 +160,7 @@ def cmd_refresh(args: argparse.Namespace) -> None:
         from ontario_data.tools.retrieval import (
             _download_arcgis_resource_data,
             _download_resource_data,
+            truncation_warning,
         )
 
         async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as http:
@@ -196,6 +197,9 @@ def cmd_refresh(args: argparse.Namespace) -> None:
             cache.update_expires_at(bare_id, expires_at)
 
             print(f"Refreshed {bare_id}: {len(df)} rows -> {meta['table_name']}")
+            warning = truncation_warning(df)
+            if warning:
+                print(f"WARNING: {warning}", file=sys.stderr)
 
     asyncio.run(_do_refresh())
 

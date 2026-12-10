@@ -144,3 +144,99 @@ class TestErrorHandling:
             await client.package_show("anything")
 
 
+
+
+def _datastore_pages(rows: list[dict], *, with_total: bool = True, total: int | None = None):
+    """respx side effect serving `rows` through limit/offset like CKAN does."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        limit = int(request.url.params["limit"])
+        offset = int(request.url.params["offset"])
+        result = {"fields": [{"id": "n", "type": "int"}], "records": rows[offset:offset + limit]}
+        if with_total:
+            result["total"] = len(rows) if total is None else total
+        return httpx.Response(200, json={"success": True, "result": result})
+    return handler
+
+
+class TestDatastoreSearchAll:
+    """U3: a shortened download must be flagged, never silent."""
+
+    ROWS = tuple({"n": i} for i in range(7))
+    URL = f"{BASE_URL}/api/3/action/datastore_search"
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_collects_all_pages(self, client):
+        route = respx.get(self.URL).mock(side_effect=_datastore_pages(list(self.ROWS)))
+        result = await client.datastore_search_all("r1", page_size=3)
+        assert result["records"] == list(self.ROWS)
+        assert result["total"] == 7
+        assert result["truncated"] is False
+        assert route.call_count == 3
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_missing_total_pages_until_short_page(self, client):
+        """Without `total` the old loop stopped after the first page."""
+        route = respx.get(self.URL).mock(side_effect=_datastore_pages(list(self.ROWS), with_total=False))
+        result = await client.datastore_search_all("r1", page_size=3)
+        assert result["records"] == list(self.ROWS)
+        assert result["total"] == 7
+        assert result["truncated"] is False
+        assert route.call_count == 3
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_missing_total_with_exact_multiple_of_page_size(self, client):
+        rows = list(self.ROWS[:6])
+        route = respx.get(self.URL).mock(side_effect=_datastore_pages(rows, with_total=False))
+        result = await client.datastore_search_all("r1", page_size=3)
+        assert result["records"] == rows
+        assert result["truncated"] is False
+        assert route.call_count == 3  # the third, empty page ends it
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_row_cap_sets_truncated(self, client, monkeypatch):
+        monkeypatch.setattr(CKANClient, "MAX_RECORDS", 4)
+        respx.get(self.URL).mock(side_effect=_datastore_pages(list(self.ROWS)))
+        result = await client.datastore_search_all("r1", page_size=2)
+        assert len(result["records"]) == 4
+        assert result["total"] == 7
+        assert result["truncated"] is True
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_row_cap_without_total_sets_truncated(self, client, monkeypatch):
+        monkeypatch.setattr(CKANClient, "MAX_RECORDS", 4)
+        respx.get(self.URL).mock(side_effect=_datastore_pages(list(self.ROWS), with_total=False))
+        result = await client.datastore_search_all("r1", page_size=2)
+        assert len(result["records"]) == 4
+        assert result["truncated"] is True
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_total_equal_to_cap_is_not_truncated(self, client, monkeypatch):
+        monkeypatch.setattr(CKANClient, "MAX_RECORDS", 4)
+        respx.get(self.URL).mock(side_effect=_datastore_pages(list(self.ROWS)[:4]))
+        result = await client.datastore_search_all("r1", page_size=2)
+        assert len(result["records"]) == 4
+        assert result["truncated"] is False
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_portal_delivering_fewer_rows_than_total_is_truncated(self, client):
+        respx.get(self.URL).mock(side_effect=_datastore_pages(list(self.ROWS)[:5], total=100))
+        result = await client.datastore_search_all("r1", page_size=3)
+        assert len(result["records"]) == 5
+        assert result["total"] == 100
+        assert result["truncated"] is True
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_empty_resource(self, client):
+        respx.get(self.URL).mock(side_effect=_datastore_pages([]))
+        result = await client.datastore_search_all("r1", page_size=3)
+        assert result["records"] == []
+        assert result["total"] == 0
+        assert result["truncated"] is False

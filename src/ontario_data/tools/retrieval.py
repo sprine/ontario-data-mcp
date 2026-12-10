@@ -90,6 +90,10 @@ async def _download_resource_data(
         df = pd.DataFrame(result["records"])
         internal_cols = [c for c in df.columns if c.startswith("_")]
         df = df.drop(columns=internal_cols, errors="ignore")
+        if result.get("truncated"):
+            # Travels with the frame so every caller (tool, CLI, refresh) can
+            # report it; see truncation_warning().
+            df.attrs["truncated"] = {"rows": len(df), "total": result.get("total")}
         return df, resource, dataset
 
     if not url:
@@ -115,6 +119,21 @@ async def _download_resource_data(
         raise ValueError(f"Unsupported format for tabular import: {fmt}. URL: {url}")
 
     return df, resource, dataset
+
+
+def truncation_warning(df: pd.DataFrame) -> str | None:
+    """Message for a download that did not get every row, else None."""
+    info = df.attrs.get("truncated")
+    if not info:
+        return None
+    total = info.get("total")
+    of_total = f" of {total:,}" if isinstance(total, int) and total > info["rows"] else ""
+    return (
+        f"TRUNCATED DOWNLOAD: only {info['rows']:,}{of_total} rows were retrieved "
+        f"from the portal's datastore (row cap {CKANClient.MAX_RECORDS:,}). "
+        f"This table is incomplete: counts, sums and 'not found' results from it "
+        f"are unreliable. Use query_resource or sql_query for exact answers."
+    )
 
 
 async def _download_arcgis_resource_data(
@@ -228,8 +247,10 @@ async def download_resource(
 
     await ctx.report_progress(100, 100, "Done")
 
+    warning = truncation_warning(df)
     return md_response(
-        status="downloaded",
+        **({"warning": f"**{warning}**"} if warning else {}),
+        status="downloaded_truncated" if warning else "downloaded",
         table_name=table_name,
         row_count=len(df),
         columns=list(df.columns),
@@ -326,6 +347,7 @@ async def refresh_cache(
 
     http_client = get_lifespan_state(ctx)["http_client"]
     results = []
+    truncated: list[str] = []
     for i, item in enumerate(cached):
         await ctx.report_progress(i, len(cached), f"Refreshing {item['table_name']}...")
         try:
@@ -347,8 +369,26 @@ async def refresh_cache(
             update_freq = dataset.get("update_frequency")
             expires_at = compute_expires_at(datetime.now(timezone.utc), update_freq)
             await asyncio.to_thread(cache.update_expires_at, item["resource_id"], expires_at)
-            results.append({"resource_id": item["resource_id"], "status": "refreshed", "new_row_count": len(df)})
+            warning = truncation_warning(df)
+            if warning:
+                truncated.append(f"{item['resource_id']}: {warning}")
+            results.append({
+                "resource_id": item["resource_id"],
+                "status": "refreshed_truncated" if warning else "refreshed",
+                "new_row_count": len(df),
+                "detail": "incomplete - see warning" if warning else "",
+            })
         except Exception as e:
-            results.append({"resource_id": item["resource_id"], "status": "error", "error": str(e)})
+            # Same keys as the success rows: md_response builds the table
+            # header from the first row, so a differing "error" key vanished
+            # whenever a successful refresh came first.
+            results.append({
+                "resource_id": item["resource_id"],
+                "status": "error",
+                "new_row_count": None,
+                "detail": str(e),
+            })
 
+    if truncated:
+        return md_response(warning=[f"**{w}**" for w in truncated], refreshed=results)
     return md_response(refreshed=results)

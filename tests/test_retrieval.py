@@ -103,3 +103,91 @@ class TestCsvDownload:
             df, _, _ = await _download_resource_data(file_resource_client("CSV"), "res-file-1", http)
         assert df.to_dict("records") == [{"ville": "Montr\xe9al", "n": 1}]
         assert isinstance(df, pd.DataFrame)
+
+
+def datastore_client(records, *, truncated=False, total=None, resource_id="res-ds-1"):
+    client = AsyncMock()
+    client.resource_show.return_value = {
+        "id": resource_id, "package_id": "pkg-1", "format": "CSV",
+        "url": "https://example.com/d.csv", "datastore_active": True,
+    }
+    client.package_show.return_value = {"id": "pkg-1", "name": "big", "update_frequency": "monthly"}
+    client.datastore_search_all.return_value = {
+        "records": records, "fields": [],
+        "total": len(records) if total is None else total, "truncated": truncated,
+    }
+    return client
+
+
+class TestTruncatedDownloads:
+    """U3: download_resource / refresh_cache say when the copy is incomplete."""
+
+    RECORDS = tuple({"_id": i, "n": i} for i in range(1, 6))
+
+    @pytest.mark.asyncio
+    async def test_download_resource_states_truncation_first(self, cache):
+        from ontario_data.tools.retrieval import download_resource
+
+        ctx = make_ctx(cache, datastore_client(list(self.RECORDS), truncated=True, total=1_234_567))
+        result = await download_resource(resource_id="ontario:res-ds-1", ctx=ctx)
+
+        first_line = result.splitlines()[0]
+        assert "TRUNCATED DOWNLOAD" in first_line
+        assert "only 5 of 1,234,567 rows" in first_line
+        assert "**status:** downloaded_truncated" in result
+        assert cache.is_cached("res-ds-1")
+
+    @pytest.mark.asyncio
+    async def test_complete_download_has_no_warning(self, cache):
+        from ontario_data.tools.retrieval import download_resource
+
+        ctx = make_ctx(cache, datastore_client(list(self.RECORDS)))
+        result = await download_resource(resource_id="ontario:res-ds-1", ctx=ctx)
+        assert "TRUNCATED" not in result
+        assert "**status:** downloaded\n" in result
+
+    @pytest.mark.asyncio
+    async def test_refresh_cache_states_truncation(self, cache):
+        from ontario_data.tools.retrieval import download_resource, refresh_cache
+
+        client = datastore_client(list(self.RECORDS))
+        ctx = make_ctx(cache, client)
+        await download_resource(resource_id="ontario:res-ds-1", ctx=ctx)
+
+        client.datastore_search_all.return_value = {
+            "records": list(self.RECORDS[:3]), "fields": [], "total": 9000, "truncated": True,
+        }
+        result = await refresh_cache(resource_id="res-ds-1", ctx=ctx)
+        assert "TRUNCATED DOWNLOAD: only 3 of 9,000 rows" in result.splitlines()[0]
+        assert "| res-ds-1 | refreshed_truncated | 3 |" in result
+
+    @pytest.mark.asyncio
+    async def test_refresh_cache_reports_errors_after_a_success(self, cache):
+        """The error text was dropped from the table when a success row came first."""
+        from ontario_data.tools.retrieval import download_resource, refresh_cache
+
+        ok = datastore_client(list(self.RECORDS), resource_id="aaaaaaaa-ok")
+        ctx = make_ctx(cache, ok)
+        await download_resource(resource_id="ontario:aaaaaaaa-ok", ctx=ctx)
+        ok.resource_show.return_value = {**ok.resource_show.return_value, "id": "bbbbbbbb-bad"}
+        await download_resource(resource_id="ontario:bbbbbbbb-bad", ctx=ctx)
+
+        async def show(resource_id):
+            if resource_id == "bbbbbbbb-bad":
+                raise RuntimeError("portal exploded")
+            return {"id": resource_id, "package_id": "pkg-1", "format": "CSV",
+                    "url": "https://example.com/d.csv", "datastore_active": True}
+
+        ok.resource_show = AsyncMock(side_effect=show)
+        result = await refresh_cache(ctx=ctx)
+        assert "| aaaaaaaa-ok | refreshed | 5 |" in result
+        assert "| bbbbbbbb-bad | error |" in result
+        assert "portal exploded" in result
+
+    def test_truncation_warning_helper(self):
+        from ontario_data.tools.retrieval import truncation_warning
+
+        df = pd.DataFrame({"n": [1, 2]})
+        assert truncation_warning(df) is None
+        df.attrs["truncated"] = {"rows": 2, "total": 2}
+        assert "only 2 rows were retrieved" in truncation_warning(df)

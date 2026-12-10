@@ -109,7 +109,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
   queries CKAN portals and says so.
 - [x] done — **U2 — ArcGIS pagination off by one** (`arcgis_client.py`). OGC Records
   `startindex` is 1-based; pass `start + 1`.
-- [ ] **U3 — Datastore download silently truncated** (`ckan_client.py`
+- [x] done — **U3 — Datastore download silently truncated** (`ckan_client.py`
   `datastore_search_all`, `tools/retrieval.py`). The 500,000-row cap only
   logs; a response without `total` stops after one page.
   Fix: return a `truncated` flag; when `total` is missing keep paging until a
