@@ -44,8 +44,53 @@ def _fq_value(value: Any) -> str:
 
 
 class CKANError(Exception):
-    """Error returned by the CKAN API."""
-    pass
+    """Error returned by the CKAN API.
+
+    ``status_code`` is the HTTP status when the error came with one (CKAN
+    answers 4xx with a JSON error body), else None.
+    """
+
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _ckan_error_message(response: httpx.Response) -> str | None:
+    """Extract the message from a CKAN JSON error body, or None if the
+    response is not one (HTML error page, empty body, proxy error...).
+
+    CKAN reports errors as ``{"success": false, "error": {...}}``. The error
+    object has a ``message`` for most errors; validation errors instead list
+    the offending fields, e.g. ``{"__type": "Validation Error",
+    "resource_id": ["Not found: Resource"]}``.
+    """
+    try:
+        data = response.json()
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("success") is not False:
+        return None
+    error = data.get("error")
+    if isinstance(error, str):
+        return error or None
+    if not isinstance(error, dict):
+        return None
+    kind = error.get("__type")
+    message = error.get("message")
+    if not message:
+        details = {k: v for k, v in error.items() if k != "__type"}
+        message = "; ".join(
+            f"{k}: {', '.join(map(str, v)) if isinstance(v, list) else v}"
+            for k, v in details.items()
+        )
+    if not message:
+        return kind
+    message = str(message)
+    # Prefix the error type unless it would only repeat the message
+    # ("Not Found Error" / "Not found").
+    if kind and kind.lower() not in message.lower() and message.lower() not in kind.lower():
+        return f"{kind}: {message}"
+    return message
 
 
 class CKANClient:
@@ -108,6 +153,18 @@ class CKANClient:
                     )
                     await asyncio.sleep(delay)
                     continue
+
+                if 400 <= response.status_code < 500:
+                    # Not retryable. CKAN explains 4xx responses in a JSON
+                    # body ("Not found", which field failed validation, a SQL
+                    # error...); raise_for_status() would discard it and
+                    # leave only "Client error '409 Conflict' for url ...".
+                    message = _ckan_error_message(response)
+                    if message is not None:
+                        raise CKANError(
+                            f"{action} failed (HTTP {response.status_code}): {message}",
+                            status_code=response.status_code,
+                        )
 
                 response.raise_for_status()
                 try:

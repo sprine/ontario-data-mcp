@@ -280,3 +280,83 @@ class TestFilterQueryQuoting:
         )
         fq = route.calls.last.request.url.params["fq"]
         assert fq == 'organization:"Ministry of Health" res_format:CSV'
+
+
+class TestHttpErrorBodies:
+    """U8: CKAN explains 4xx errors in a JSON body; that text must reach the user."""
+
+    URL = f"{BASE_URL}/api/3/action"
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_404_with_ckan_body(self, client):
+        from ontario_data.ckan_client import CKANError
+
+        route = respx.get(f"{self.URL}/package_show").mock(return_value=httpx.Response(404, json={
+            "success": False, "error": {"message": "Not found", "__type": "Not Found Error"},
+        }))
+        with pytest.raises(CKANError) as excinfo:
+            await client.package_show("nope")
+        assert str(excinfo.value) == "package_show failed (HTTP 404): Not found"
+        assert excinfo.value.status_code == 404
+        assert route.call_count == 1  # not retried
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_409_validation_error_lists_fields(self, client):
+        from ontario_data.ckan_client import CKANError
+
+        respx.get(f"{self.URL}/datastore_search").mock(return_value=httpx.Response(409, json={
+            "success": False,
+            "error": {"__type": "Validation Error", "fields": ["Unknown field: yeer"], "limit": "Invalid integer"},
+        }))
+        with pytest.raises(CKANError) as excinfo:
+            await client.datastore_search("r1")
+        text = str(excinfo.value)
+        assert "HTTP 409" in text
+        assert "Validation Error" in text
+        assert "fields: Unknown field: yeer" in text
+        assert "limit: Invalid integer" in text
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_400_sql_error_message(self, client):
+        from ontario_data.ckan_client import CKANError
+
+        respx.get(f"{self.URL}/datastore_search_sql").mock(return_value=httpx.Response(400, json={
+            "success": False,
+            "error": {"__type": "Validation Error", "query": ['column "yeer" does not exist']},
+        }))
+        with pytest.raises(CKANError, match='HTTP 400.*column "yeer" does not exist'):
+            await client.datastore_sql('SELECT yeer FROM "r1"')
+
+    @respx.mock
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("response", [
+        httpx.Response(404),
+        httpx.Response(404, text="<html>Not Found</html>"),
+        httpx.Response(403, json={"detail": "forbidden by proxy"}),
+        httpx.Response(404, json=["not", "a", "dict"]),
+    ])
+    async def test_4xx_without_ckan_body_is_still_an_http_error(self, client, response):
+        respx.get(f"{self.URL}/package_show").mock(return_value=response)
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.package_show("nope")
+
+    @respx.mock
+    @pytest.mark.asyncio
+    async def test_error_is_classified_as_not_transient(self, client):
+        from ontario_data.ckan_client import CKANError
+        from ontario_data.utils import is_transient_error
+
+        respx.get(f"{self.URL}/package_show").mock(return_value=httpx.Response(404, json={
+            "success": False, "error": {"message": "Not found", "__type": "Not Found Error"},
+        }))
+        with pytest.raises(CKANError) as excinfo:
+            await client.package_show("nope")
+        assert is_transient_error(excinfo.value) is False
+
+    def test_plain_ckan_error_has_no_status(self):
+        from ontario_data.ckan_client import CKANError
+
+        assert CKANError("boom").status_code is None

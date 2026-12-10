@@ -129,7 +129,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
 - [x] done — **U7 — CKAN `fq` values unquoted** (`ckan_client.py`). Quote values that
   contain whitespace or Solr special characters; leave already-quoted values
   and simple tokens alone.
-- [ ] **U8 — CKAN error bodies are lost** (`ckan_client.py` `_request`).
+- [x] done — **U8 — CKAN error bodies are lost** (`ckan_client.py` `_request`).
   On a non-retryable 4xx, read the CKAN JSON error message and raise
   `CKANError` with it (keep the status code in the text).
 
