@@ -42,7 +42,7 @@ import duckdb
 from fastmcp import Context
 from fastmcp.tools.tool import ToolResult
 
-from ontario_data.cache import InvalidQueryError, quote_identifier, strip_trailing_semicolons
+from ontario_data.cache import InvalidQueryError, quote_identifier
 from ontario_data.formatting import format_records
 from ontario_data.server import READONLY, mcp
 from ontario_data.staleness import staleness_from_timestamps
@@ -256,14 +256,15 @@ def _run_cached_query(cache, sql: str) -> ToolResult:
 
         # --- Truncation (Item 2) ---
         truncated_total = None
+        total_is_exact = True
         if len(results) > MAX_QUERY_ROWS:
             try:
-                # Newlines keep a trailing "-- comment" from swallowing the ")".
-                inner = strip_trailing_semicolons(sql)
-                count_row = cache.execute_sql(f"SELECT COUNT(*) FROM (\n{inner}\n)")
-                truncated_total = count_row[0][0]
+                # Sandboxed and subject to QUERY_TIMEOUT, like the query itself.
+                truncated_total = cache.count_rows(sql)
             except (duckdb.Error, InvalidQueryError):
+                # Not countable (or too slow): all we know is "more than the cap".
                 truncated_total = len(results)
+                total_is_exact = False
             results = results[:MAX_QUERY_ROWS]
 
         # --- Post-query heuristic warnings (Item 5) ---
@@ -288,7 +289,7 @@ def _run_cached_query(cache, sql: str) -> ToolResult:
         if truncated_total is not None and truncated_total > MAX_QUERY_ROWS:
             parts.append(
                 f"\n**Warning:** Results truncated to {MAX_QUERY_ROWS:,} of "
-                f"{truncated_total:,} rows. Add a LIMIT, WHERE, or aggregation "
+                f"{'' if total_is_exact else 'at least '}{truncated_total:,} rows. Add a LIMIT, WHERE, or aggregation "
                 f"to your query for accurate analysis."
             )
 

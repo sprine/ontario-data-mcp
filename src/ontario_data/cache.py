@@ -728,6 +728,19 @@ class CacheManager:
         rows, _ = self.query_with_meta(sql)
         return rows
 
+    def count_rows(self, sql: str) -> int:
+        """Number of rows a validated read-only query returns.
+
+        Runs through the same sandboxed, timed path as the query itself
+        (query_with_meta), so counting cannot outlive QUERY_TIMEOUT or reach
+        outside the cache. Raises InvalidQueryError / duckdb.Error when the
+        statement cannot be counted (e.g. DESCRIBE) or the count times out.
+        """
+        # Newlines keep a trailing "-- comment" from swallowing the ")".
+        inner = strip_trailing_semicolons(sql)
+        rows, _ = self.query_with_meta(f"SELECT COUNT(*) AS n FROM (\n{inner}\n)")
+        return int(rows[0]["n"])
+
     # Timeout (seconds) for user-supplied SQL executed via query/query_with_meta.
     QUERY_TIMEOUT = 30
 

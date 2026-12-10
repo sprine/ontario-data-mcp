@@ -279,6 +279,68 @@ class TestQueryCachedTruncation:
         assert "2,000" in text
         assert "5,000" in text
 
+    def _big_table(self, cache, rows=5000):
+        cache.store_resource(
+            resource_id="test-big", dataset_id="test-ds", table_name="ds_big_table",
+            df=pd.DataFrame({"id": range(rows)}), source_url="http://example.com",
+        )
+
+    @pytest.mark.asyncio
+    async def test_count_uses_the_sandboxed_path(self, cache, monkeypatch):
+        """I3: the row count used to run on the trusted connection, without a timeout."""
+        from ontario_data.tools.querying import query_cached
+
+        self._big_table(cache)
+        trusted_sql = []
+        real_execute_sql = cache.execute_sql
+
+        def spy_execute_sql(sql, *args, **kwargs):
+            trusted_sql.append(sql)
+            return real_execute_sql(sql, *args, **kwargs)
+
+        sandboxed = []
+        real_sandbox = cache._connect_sandboxed
+
+        def spy_sandbox():
+            sandboxed.append(1)
+            return real_sandbox()
+
+        monkeypatch.setattr(cache, "execute_sql", spy_execute_sql)
+        monkeypatch.setattr(cache, "_connect_sandboxed", spy_sandbox)
+
+        result = await query_cached(sql='SELECT * FROM "ds_big_table" -- all of it', ctx=make_mock_context(cache))
+
+        assert result.structured_content["total_rows"] == 5000
+        assert len(sandboxed) == 2  # the query and its count
+        assert not [q for q in trusted_sql if "ds_big_table\" -- all of it" in q]
+
+    @pytest.mark.asyncio
+    async def test_count_is_subject_to_the_query_timeout(self, cache, monkeypatch):
+        """A count that cannot finish in time is abandoned, and the answer says so."""
+        import time
+
+        from ontario_data.tools.querying import MAX_QUERY_ROWS, query_cached
+
+        monkeypatch.setattr(CacheManager, "QUERY_TIMEOUT", 0.5)
+        started = time.monotonic()
+        # Streams its first rows immediately, but counting needs all 10^12 of them.
+        result = await query_cached(
+            sql="SELECT a.range AS x FROM range(1000000) a, range(1000000) b",
+            ctx=make_mock_context(cache),
+        )
+
+        assert time.monotonic() - started < 10
+        assert len(result.structured_content["rows"]) == MAX_QUERY_ROWS
+        assert result.structured_content["truncated"] is True
+        assert f"of at least {MAX_QUERY_ROWS + 1:,} rows" in result.content[0].text
+
+    def test_count_rows_rejects_writes(self, cache):
+        self._big_table(cache, rows=3)
+        assert cache.count_rows('SELECT * FROM "ds_big_table";') == 3
+        with pytest.raises(InvalidQueryError):
+            cache.count_rows('DELETE FROM "ds_big_table"')
+        assert cache.count_rows('SELECT * FROM "ds_big_table"') == 3
+
     @pytest.mark.asyncio
     async def test_no_truncation_with_limit(self, populated_cache):
         from ontario_data.tools.querying import query_cached

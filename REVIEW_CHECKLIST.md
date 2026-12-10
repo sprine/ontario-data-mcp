@@ -147,7 +147,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
   intentional `E402` tool-registration imports need).
 - [x] done — **I1 — Blocking calls on the event loop.** Move DuckDB queries, pandas /
   geopandas parsing and `validate()` in async tools to `asyncio.to_thread`.
-- [ ] **I3 — Truncation row count re-runs the query unsandboxed with no
+- [x] done — **I3 — Truncation row count re-runs the query unsandboxed with no
   timeout.** Run it through the sandboxed, timed path.
 - [ ] **I4 — `_check_data_stability` is misleading.** It can only detect a
   refresh during the validation call itself. Report the table's download time
