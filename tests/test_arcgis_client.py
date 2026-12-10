@@ -390,3 +390,94 @@ class TestLayerIndexFallback:
         )
         with pytest.raises(httpx.HTTPStatusError):
             await client.package_show("abc123_0")
+
+
+def _v3_dataset(item_id: str = "abc123_0") -> dict:
+    return {"data": {"id": item_id, "attributes": {"title": "Parks", "description": "d", "tags": []}}}
+
+
+class TestRetryPolicy:
+    """I5: search and show retry like the Downloads call, and honour the timeout setting."""
+
+    def _client(self, responses, **kwargs):
+        mock_client = AsyncMock(spec=httpx.AsyncClient)
+        mock_client.get.side_effect = responses
+        return ArcGISHubClient(base_url="https://open.ottawa.ca", http_client=mock_client, **kwargs), mock_client
+
+    @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+    async def test_package_search_retries_transient_status(self, status):
+        client, http = self._client([
+            httpx.Response(status, request=_FAKE_REQUEST),
+            httpx.Response(200, request=_FAKE_REQUEST, json=make_ogc_search_response([make_ogc_feature()])),
+        ])
+        result = await client.package_search(query="parks")
+        assert result["count"] == 1
+        assert http.get.call_count == 2
+
+    async def test_package_show_retries_transient_status(self):
+        client, http = self._client([
+            httpx.Response(503, request=_FAKE_REQUEST),
+            httpx.Response(200, request=_FAKE_REQUEST, json=_v3_dataset()),
+        ])
+        result = await client.package_show("abc123_0")
+        assert result["title"] == "Parks"
+        assert http.get.call_count == 2
+
+    async def test_network_errors_are_retried(self):
+        client, http = self._client([
+            httpx.ConnectError("boom"),
+            httpx.ReadTimeout("slow"),
+            httpx.Response(200, request=_FAKE_REQUEST, json=_v3_dataset()),
+        ])
+        assert (await client.package_show("abc123_0"))["title"] == "Parks"
+        assert http.get.call_count == 3
+
+    async def test_gives_up_after_max_retries_with_the_http_error(self):
+        client, http = self._client([httpx.Response(503, request=_FAKE_REQUEST)] * 10)
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            await client.package_search(query="parks")
+        assert exc_info.value.response.status_code == 503
+        assert http.get.call_count == 4  # first attempt + 3 retries, as for downloads
+
+    async def test_gives_up_after_max_retries_with_the_network_error(self):
+        client, http = self._client([httpx.ConnectError("boom")] * 10, max_retries=2)
+        with pytest.raises(httpx.ConnectError):
+            await client.package_show("abc123_0")
+        assert http.get.call_count == 3
+
+    async def test_client_errors_are_not_retried(self):
+        client, http = self._client([httpx.Response(400, request=_FAKE_REQUEST)] * 3)
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.package_search(query="parks")
+        assert http.get.call_count == 1
+
+    async def test_backoff_is_exponential(self, monkeypatch):
+        delays = []
+
+        async def record(delay, result=None):
+            delays.append(delay)
+
+        monkeypatch.setattr("asyncio.sleep", record)
+        client, _ = self._client([httpx.ConnectError("boom")] * 10, base_delay=1.0)
+        with pytest.raises(httpx.ConnectError):
+            await client.package_search(query="parks")
+        assert delays == [1.0, 2.0, 4.0]
+
+    async def test_timeout_env_is_honoured(self, monkeypatch):
+        monkeypatch.setenv("ONTARIO_DATA_TIMEOUT", "7.5")
+        client, http = self._client([
+            httpx.Response(200, request=_FAKE_REQUEST, json=make_ogc_search_response([])),
+        ])
+        assert client.timeout == 7.5
+        await client.package_search(query="parks")
+        assert http.get.call_args.kwargs["timeout"] == 7.5
+
+        own = ArcGISHubClient(base_url="https://open.ottawa.ca")
+        try:
+            assert (await own._get_client()).timeout == httpx.Timeout(7.5)
+        finally:
+            await own.close()
+
+    async def test_explicit_timeout_wins(self, monkeypatch):
+        monkeypatch.setenv("ONTARIO_DATA_TIMEOUT", "7.5")
+        assert ArcGISHubClient(timeout=3).timeout == 3

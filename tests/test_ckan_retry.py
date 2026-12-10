@@ -1,3 +1,4 @@
+import itertools
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -110,3 +111,71 @@ async def test_successful_request_no_retry():
         client = CKANClient(http_client=http_client, base_delay=0.01)
         result = await client.package_search(query="test")
         assert result["count"] == 5
+
+
+class _FakeClock:
+    """A monotonic clock that only moves when the code under test sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    async def sleep(self, delay, result=None):
+        self.now += delay
+        await _yield_to_loop()
+
+
+async def _yield_to_loop():
+    import asyncio
+
+    fut = asyncio.get_running_loop().create_future()
+    asyncio.get_running_loop().call_soon(fut.set_result, None)
+    await fut
+
+
+async def test_rate_limiter_spaces_out_concurrent_calls(monkeypatch):
+    """I5: calls issued together used to all wait the same time and fire at once."""
+    import asyncio
+
+    clock = _FakeClock()
+    monkeypatch.setattr("time.monotonic", clock.monotonic)
+    monkeypatch.setattr("asyncio.sleep", clock.sleep)
+
+    client = CKANClient(http_client=AsyncMock(), rate_limit=10)  # one request per 0.1 s
+    stamps = []
+
+    async def one_call():
+        await client._rate_limit()
+        stamps.append(clock.now)
+
+    await client._rate_limit()  # a request has just gone out
+    await asyncio.gather(*[one_call() for _ in range(5)])
+
+    stamps.sort()
+    gaps = [round(later - earlier, 6) for earlier, later in itertools.pairwise(stamps)]
+    assert gaps == [0.1] * 4
+    assert round(stamps[0] - 1000.0, 6) == 0.1
+
+
+async def test_rate_limiter_does_not_delay_spaced_calls(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr("time.monotonic", clock.monotonic)
+    slept = []
+
+    async def sleep(delay, result=None):
+        slept.append(delay)
+
+    monkeypatch.setattr("asyncio.sleep", sleep)
+    client = CKANClient(http_client=AsyncMock(), rate_limit=10)
+    await client._rate_limit()
+    clock.now += 5
+    await client._rate_limit()
+    assert slept == []
+
+
+async def test_rate_limiter_disabled(monkeypatch):
+    client = CKANClient(http_client=AsyncMock(), rate_limit=0)
+    await client._rate_limit()
+    assert client._last_request_time == 0

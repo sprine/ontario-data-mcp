@@ -153,7 +153,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
   refresh during the validation call itself. Report the table's download time
   and staleness instead of claiming "data is stable"; a stale or missing table
   makes the verdict unverifiable rather than passing.
-- [ ] **I5 — Rate limiting and retries.** Make the CKAN rate limiter safe under
+- [x] done — **I5 — Rate limiting and retries.** Make the CKAN rate limiter safe under
   concurrent calls (lock); give ArcGIS search/show the same retry policy as the
   Downloads call and honour `ONTARIO_DATA_TIMEOUT`.
 - [ ] **I6 — Dataset metadata cache never refreshes.** `get_dataset_info`

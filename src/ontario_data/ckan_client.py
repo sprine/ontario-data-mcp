@@ -117,6 +117,10 @@ class CKANClient:
             rate_limit = float(os.environ.get("ONTARIO_DATA_RATE_LIMIT", "10"))
         self._min_interval = 1.0 / rate_limit if rate_limit > 0 else 0
         self._last_request_time: float = 0
+        # Serializes the check-wait-stamp sequence below. Without it, calls
+        # issued together (fan-out, gather) all read the same timestamp, all
+        # wait the same remaining time and then hit the portal at once.
+        self._rate_lock = asyncio.Lock()
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._http_client is None:
@@ -127,11 +131,11 @@ class CKANClient:
     async def _rate_limit(self):
         if self._min_interval <= 0:
             return
-        now = time.monotonic()
-        elapsed = now - self._last_request_time
-        if elapsed < self._min_interval:
-            await asyncio.sleep(self._min_interval - elapsed)
-        self._last_request_time = time.monotonic()
+        async with self._rate_lock:
+            elapsed = time.monotonic() - self._last_request_time
+            if elapsed < self._min_interval:
+                await asyncio.sleep(self._min_interval - elapsed)
+            self._last_request_time = time.monotonic()
 
     async def _request(self, action: str, params: dict[str, Any] | None = None) -> Any:
         """Call a CKAN action API endpoint. Retries with exponential backoff

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
 import re
 from typing import Any
@@ -26,8 +27,16 @@ class ArcGISHubClient:
         org_name: str = "ottawa",
         org_title: str = "City of Ottawa",
         owner_filter: str | None = None,
+        timeout: float | None = None,
+        max_retries: int = 3,
+        base_delay: float = 1.0,
     ):
         self.base_url = base_url.rstrip("/")
+        if timeout is None:
+            timeout = float(os.environ.get("ONTARIO_DATA_TIMEOUT", "30"))
+        self.timeout = timeout
+        self.max_retries = max_retries
+        self.base_delay = base_delay
         self._http = http_client
         self._owns_client = http_client is None
         self._org = {"title": org_title, "name": org_name}
@@ -35,9 +44,46 @@ class ArcGISHubClient:
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._http is None:
-            self._http = httpx.AsyncClient(timeout=30.0)
+            self._http = httpx.AsyncClient(timeout=self.timeout)
             self._owns_client = True
         return self._http
+
+    _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+    async def _get(self, url: str, *, params: dict[str, Any] | None = None, what: str) -> httpx.Response:
+        """GET with the retry policy shared by every Hub API call.
+
+        Retries 429/5xx responses and connection/timeout errors up to
+        max_retries times with exponential backoff (base_delay * 2^attempt,
+        plus jitter for HTTP errors). When retries run out, the last response
+        is returned for the caller to judge, or the network error is raised.
+        Each request uses self.timeout (ONTARIO_DATA_TIMEOUT), whatever the
+        shared HTTP client's own default is.
+        """
+        client = await self._get_client()
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = await client.get(url, params=params, timeout=self.timeout)
+            except (httpx.ConnectError, httpx.TimeoutException) as exc:
+                if attempt >= self.max_retries:
+                    raise
+                delay = self.base_delay * (2 ** attempt)
+                logger.warning(
+                    "Network error from %s (attempt %d/%d): %s — retrying in %.1fs",
+                    what, attempt + 1, self.max_retries, exc, delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            if resp.status_code in self._RETRYABLE_STATUS_CODES and attempt < self.max_retries:
+                delay = self.base_delay * (2 ** attempt) + random.uniform(0, 0.5)
+                logger.warning(
+                    "Retryable HTTP %d from %s (attempt %d/%d), retrying in %.1fs",
+                    resp.status_code, what, attempt + 1, self.max_retries, delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+            return resp
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def close(self):
         if self._owns_client and self._http is not None:
@@ -65,7 +111,6 @@ class ArcGISHubClient:
                 filters,
             )
 
-        client = await self._get_client()
         # `start` is a 0-based offset (CKAN convention); the OGC Records API's
         # startindex is 1-based, so offset N means startindex N + 1. Sending
         # the offset unchanged repeated the last item of the previous page.
@@ -77,9 +122,10 @@ class ArcGISHubClient:
         if self._owner_filter:
             params["filter"] = f"owner={self._owner_filter}"
 
-        resp = await client.get(
+        resp = await self._get(
             f"{self.base_url}/api/search/v1/collections/all/items",
             params=params,
+            what="package_search",
         )
         resp.raise_for_status()
         try:
@@ -141,13 +187,13 @@ class ArcGISHubClient:
 
         Returns a CKAN-like package dict.
         """
-        client = await self._get_client()
-        resp = await client.get(f"{self.base_url}/api/v3/datasets/{id}")
+        what = f"package_show({id})"
+        resp = await self._get(f"{self.base_url}/api/v3/datasets/{id}", what=what)
 
         if resp.status_code == 404:
             # Bare item ID → try appending _0 (Feature Service layer convention)
             if "_" not in id:
-                resp = await client.get(f"{self.base_url}/api/v3/datasets/{id}_0")
+                resp = await self._get(f"{self.base_url}/api/v3/datasets/{id}_0", what=what)
                 if resp.is_success:
                     id = f"{id}_0"
             # Layer-suffixed ID → the expected layer index may not exist;
@@ -158,7 +204,7 @@ class ArcGISHubClient:
                     candidate = f"{base}_{layer_idx}"
                     if candidate == id:
                         continue
-                    alt = await client.get(f"{self.base_url}/api/v3/datasets/{candidate}")
+                    alt = await self._get(f"{self.base_url}/api/v3/datasets/{candidate}", what=what)
                     if alt.is_success:
                         logger.info(
                             "Dataset layer '%s' not found; using '%s' instead",
@@ -264,70 +310,42 @@ class ArcGISHubClient:
 
     # ── Download support ───────────────────────────────────────────
 
-    _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
-
     async def get_download_url(self, dataset_id: str, fmt: str = "csv") -> str | None:
         """Try to get a bulk download URL from the Downloads API.
 
         Retries on 429/5xx and transient network errors with exponential
-        backoff. Returns the URL string, or None if not available.
+        backoff (see _get). Returns the URL string, or None if not available.
         """
-        client = await self._get_client()
-        max_retries = 3
-        for attempt in range(max_retries + 1):
-            try:
-                resp = await client.get(
-                    f"{self.base_url}/api/v3/datasets/{dataset_id}/downloads",
-                    params={"spatialRefId": "4326", "format": fmt},
-                )
-                if resp.status_code == 404:
-                    return None
-                if resp.status_code in self._RETRYABLE_STATUS_CODES:
-                    if attempt < max_retries:
-                        delay = 1.0 * (2 ** attempt) + random.uniform(0, 0.5)
-                        logger.warning(
-                            "Retryable HTTP %d from Downloads API for %s "
-                            "(attempt %d/%d), retrying in %.1fs",
-                            resp.status_code, dataset_id, attempt + 1, max_retries, delay,
-                        )
-                        await asyncio.sleep(delay)
-                        continue
-                    else:
-                        logger.warning(
-                            "Downloads API returned %d for %s after %d attempts; "
-                            "no download URL available",
-                            resp.status_code, dataset_id, max_retries + 1,
-                        )
-                        return None
-                resp.raise_for_status()
-                try:
-                    data = resp.json().get("data", [])
-                except ValueError:
-                    logger.warning(
-                        "Downloads API returned non-JSON for %s (HTTP %d)",
-                        dataset_id, resp.status_code,
-                    )
-                    return None
-                for d in data:
-                    attrs = d.get("attributes", {})
-                    if attrs.get("format") == fmt and attrs.get("url"):
-                        return attrs["url"]
-                return None
-            except (httpx.ConnectError, httpx.TimeoutException) as exc:
-                if attempt < max_retries:
-                    delay = 1.0 * (2 ** attempt)
-                    logger.warning(
-                        "Network error from Downloads API for %s "
-                        "(attempt %d/%d): %s — retrying in %.1fs",
-                        dataset_id, attempt + 1, max_retries, exc, delay,
-                    )
-                    await asyncio.sleep(delay)
-                else:
-                    logger.warning(
-                        "Downloads API unreachable for %s after %d attempts: %s",
-                        dataset_id, max_retries + 1, exc,
-                    )
-                    return None
+        try:
+            resp = await self._get(
+                f"{self.base_url}/api/v3/datasets/{dataset_id}/downloads",
+                params={"spatialRefId": "4326", "format": fmt},
+                what=f"Downloads API for {dataset_id}",
+            )
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            logger.warning(
+                "Downloads API unreachable for %s after %d attempts: %s",
+                dataset_id, self.max_retries + 1, exc,
+            )
+            return None
+        if resp.status_code == 404:
+            return None
+        if resp.status_code in self._RETRYABLE_STATUS_CODES:
+            logger.warning(
+                "Downloads API returned %d for %s after %d attempts; no download URL available",
+                resp.status_code, dataset_id, self.max_retries + 1,
+            )
+            return None
+        resp.raise_for_status()
+        try:
+            data = resp.json().get("data", [])
+        except ValueError:
+            logger.warning("Downloads API returned non-JSON for %s (HTTP %d)", dataset_id, resp.status_code)
+            return None
+        for d in data:
+            attrs = d.get("attributes", {})
+            if attrs.get("format") == fmt and attrs.get("url"):
+                return attrs["url"]
         return None
 
 
