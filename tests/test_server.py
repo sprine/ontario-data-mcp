@@ -76,3 +76,17 @@ async def test_get_resource_schema_has_output_schema():
         grs = next(t for t in tools if t.name == "get_resource_schema")
         assert grs.outputSchema is not None
         assert "fields" in grs.outputSchema.get("properties", {})
+
+
+@pytest.mark.asyncio
+async def test_get_resource_schema_arcgis_id_over_the_wire():
+    """B3: an ArcGIS resource ID must produce a normal result, not a tool error."""
+    async with Client(mcp) as client:
+        result = await client.call_tool_mcp(
+            name="get_resource_schema",
+            arguments={"resource_id": "ottawa:abc123_0"},
+        )
+        assert result.isError is False
+        assert "Not available" in result.content[0].text
+        assert result.structuredContent["resource_id"] == "abc123_0"
+        assert result.structuredContent["datastore_active"] is False

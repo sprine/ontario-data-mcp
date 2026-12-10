@@ -50,7 +50,7 @@ Ground rules for every item:
 - [x] done — **B2 — `search_datasets` with an empty query crashes**
   (`tools/discovery.py`): `md_response("…", is_error=True)` passes a positional
   argument to a kwargs-only function. Return a plain friendly message.
-- [ ] **B3 — `get_resource_schema` on an ArcGIS ID crashes** (`tools/metadata.py`):
+- [x] done — **B3 — `get_resource_schema` on an ArcGIS ID crashes** (`tools/metadata.py`):
   returns a bare string from a tool with an output schema. Return a
   `ToolResult` with structured content that satisfies the schema.
   While here: an un-prefixed ID that resolves to an ArcGIS portal must take the

@@ -74,6 +74,9 @@ _RESOURCE_SCHEMA_OUTPUT_SCHEMA = {
     "required": ["resource_id"],
 }
 
+# Sentinel: the resource was found on an ArcGIS Hub portal (no datastore).
+_ARCGIS = object()
+
 
 @mcp.tool(annotations=READONLY)
 async def get_dataset_info(
@@ -167,14 +170,36 @@ async def get_resource_schema(
     configs = get_lifespan_state(ctx)["portal_configs"]
     portal, bare_id = parse_portal_id(resource_id, set(configs.keys()))
 
-    if portal and is_arcgis_portal(ctx, portal):
-        return arcgis_guard(
-            resource_id,
-            alternative=f"download_resource(resource_id='{resource_id}') to cache it, then query_cached to inspect columns",
+    def _arcgis_result(pk: str) -> ToolResult:
+        # ArcGIS Hub has no datastore to ask for a schema. This tool declares
+        # an output schema, so the answer must still be a ToolResult with
+        # structured content (a bare string is rejected by FastMCP).
+        prefixed = f"{pk}:{bare_id}"
+        alternative = (
+            f"download_resource(resource_id='{prefixed}') to cache it, "
+            f"then query_cached to inspect columns"
         )
+        return ToolResult(
+            content=arcgis_guard(prefixed, alternative=alternative),
+            structured_content={
+                "resource_id": bare_id,
+                "datastore_active": False,
+                "hint": f"ArcGIS Hub has no remote datastore API. Use {alternative}.",
+            },
+        )
+
+    if portal and is_arcgis_portal(ctx, portal):
+        return _arcgis_result(portal)
 
     async def _schema(pk: str):
         ckan, _ = get_deps(ctx, pk)
+        if is_arcgis_portal(ctx, pk):
+            # Un-prefixed ID being tried against an ArcGIS portal: confirm the
+            # item exists there (raises if not, so fan_out moves on), then
+            # answer as for a prefixed ArcGIS ID instead of calling
+            # CKAN-only datastore methods.
+            await ckan.resource_show(bare_id)
+            return _ARCGIS
         resource = await ckan.resource_show(bare_id)
         if not resource.get("datastore_active"):
             fmt = (resource.get("format") or "unknown").upper()
@@ -206,7 +231,10 @@ async def get_resource_schema(
         data = await _schema(portal)
     else:
         results = await fan_out(ctx, None, _schema, first_match=True)
-        _, data = unwrap_first_match(results, bare_id, "Resource")
+        portal, data = unwrap_first_match(results, bare_id, "Resource")
+
+    if data is _ARCGIS:
+        return _arcgis_result(portal)
 
     markdown = md_response(**data)
     return ToolResult(content=markdown, structured_content=data)
