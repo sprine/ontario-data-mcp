@@ -206,6 +206,11 @@ class TestClaimVsResults:
         assert result.valid is False
         assert any("SQL failed validation" in s for s in result.steps)
 
+    def test_syntax_error_is_unverifiable_not_a_failed_claim(self, cache):
+        result = validate(sql="SELEC 1", claim="The answer is 1.", cache=cache)
+        assert result.valid is None
+        assert any("Query execution failed" in s for s in result.steps)
+
     def test_string_case_insensitive(self, cache):
         _store(cache, "t_cities", pd.DataFrame({
             "city": ["Toronto"],

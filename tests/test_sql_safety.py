@@ -250,8 +250,56 @@ class TestSupportedQueryForms:
     def test_semicolon_inside_string_returns_value(self, cache_with_table):
         assert cache_with_table.query("SELECT 'a;b' AS v;") == [{"v": "a;b"}]
 
-    def test_syntax_error_is_reported_by_duckdb(self):
-        import duckdb
+    def test_syntax_error_is_an_invalid_query_error(self):
+        from ontario_data.cache import QuerySyntaxError
 
-        with pytest.raises(duckdb.ParserException):
+        with pytest.raises(QuerySyntaxError, match="could not be parsed"):
             _validate_sql("SELEC 1")
+        assert issubclass(QuerySyntaxError, InvalidQueryError)
+
+
+class TestValidationIsSideEffectFree:
+    """Validator nits on S1: validation must not raise raw DuckDB errors or
+    touch the filesystem."""
+
+    @pytest.mark.parametrize("sql", [
+        "PRAGMA import_database('{dir}')",
+        "IMPORT DATABASE '{dir}'",
+        "EXPLAIN ANALYZE PRAGMA import_database('{dir}')",
+        "/* c */ import database '{dir}'",
+        "pragma IMPORT_DATABASE('{dir}')",
+    ])
+    def test_import_database_is_refused_before_parsing(self, tmp_path, sql):
+        # A schema.sql in the directory would be opened by DuckDB's parser;
+        # a missing one used to surface as duckdb.IOException.
+        for directory in (tmp_path, tmp_path / "missing"):
+            with pytest.raises(InvalidQueryError, match="read-only"):
+                _validate_sql(sql.format(dir=directory))
+
+    def test_import_database_does_not_execute(self, tmp_path):
+        (tmp_path / "schema.sql").write_text("CREATE TABLE pwned (i INTEGER);")
+        (tmp_path / "load.sql").write_text("")
+        cache = CacheManager(db_path=str(tmp_path / "test.duckdb"))
+        cache.initialize()
+        with pytest.raises(InvalidQueryError):
+            cache.query(f"PRAGMA import_database('{tmp_path}')")
+        assert cache.execute_sql("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'pwned'")[0][0] == 0
+
+    @pytest.mark.parametrize("sql", [
+        "EXPORT DATABASE '/tmp/x'",
+        "PRAGMA export_database('/tmp/x')",
+        "PRAGMA copy_database('a', 'b')",
+        "PRAGMA no_such_pragma",
+        "SELEC 1",
+        "SELECT 'unterminated",
+        "EXPLAIN ANALYZE VERBOSE SELECT 1",
+        "((((",
+    ])
+    def test_only_invalid_query_error_escapes(self, sql):
+        with pytest.raises(InvalidQueryError):
+            _validate_sql(sql)
+
+    @pytest.mark.parametrize("sql", ["SELECT 1\x00; DROP TABLE t", "\x00", "SELECT '\x00'"])
+    def test_nul_character_rejected(self, sql):
+        with pytest.raises(InvalidQueryError, match="NUL"):
+            _validate_sql(sql)

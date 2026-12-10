@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from ontario_data.cache import CacheManager, InvalidQueryError
+from ontario_data.cache import CacheManager, InvalidQueryError, QuerySyntaxError
 
 logger = logging.getLogger("ontario_data.validate_results")
 
@@ -194,6 +194,10 @@ def _check_claim_vs_results(
     # Execute SQL
     try:
         rows, fields = cache.query_with_meta(sql, max_rows=2000)
+    except QuerySyntaxError as exc:
+        # Not a verdict on the claim: the SQL itself is broken.
+        steps.append(f"Query execution failed: {exc}")
+        return None, steps
     except InvalidQueryError as exc:
         steps.append(f"SQL failed validation: {exc}")
         return False, steps

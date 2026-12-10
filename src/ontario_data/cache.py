@@ -25,6 +25,11 @@ class InvalidQueryError(Exception):
     pass
 
 
+class QuerySyntaxError(InvalidQueryError):
+    """Raised when user SQL cannot be parsed at all (as opposed to parsing
+    fine and being refused)."""
+
+
 def utc_timestamp(dt: datetime | None = None) -> datetime:
     """Return *dt* (default: now) as a naive datetime in UTC, for binding to
     the cache's TIMESTAMP columns.
@@ -174,11 +179,39 @@ def _validate_sql(sql: str) -> None:
     EXPLAIN ANALYZE executes the statement it explains, so that statement must
     itself be a SELECT. A single trailing semicolon is fine.
 
-    Raises InvalidQueryError for anything else. SQL that does not parse raises
-    DuckDB's own ParserException, exactly as executing it would.
+    Raises InvalidQueryError for anything else, and its subclass
+    QuerySyntaxError for SQL that does not parse. No DuckDB exception escapes:
+    validation must behave the same whatever the SQL says.
     """
-    tokens = _tokens(sql)
+    # DuckDB's C API stops reading at a NUL, so the text after it would be
+    # validated by nobody. Not exploitable today, but there is no reason to
+    # accept it.
+    if "\x00" in sql:
+        raise InvalidQueryError("SQL queries must not contain NUL characters.")
 
+    try:
+        tokens = _tokens(sql)
+    except duckdb.Error as exc:
+        raise QuerySyntaxError(f"SQL could not be parsed: {exc}") from exc
+
+    # IMPORT DATABASE / PRAGMA import_database read '<dir>/schema.sql' while
+    # the statement is being *parsed*, so they must be refused before
+    # extract_statements sees them — otherwise validation itself could be
+    # used to probe the filesystem.
+    words = [text for _, text in tokens]
+    if "import_database" in words or words[:1] == ["import"]:
+        raise InvalidQueryError(
+            "Only read-only queries are allowed. IMPORT DATABASE is not supported."
+        )
+
+    try:
+        _check_statement(sql, tokens)
+    except duckdb.Error as exc:
+        raise QuerySyntaxError(f"SQL could not be parsed: {exc}") from exc
+
+
+def _check_statement(sql: str, tokens: list[tuple[int, str]]) -> None:
+    """The statement checks of _validate_sql (may raise duckdb.Error)."""
     # One statement only: after the first ';' nothing but more ';' may follow.
     seen_semicolon = False
     for _, text in tokens:
