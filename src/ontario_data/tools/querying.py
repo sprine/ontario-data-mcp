@@ -42,7 +42,7 @@ import duckdb
 from fastmcp import Context
 from fastmcp.tools.tool import ToolResult
 
-from ontario_data.cache import InvalidQueryError, quote_identifier
+from ontario_data.cache import InvalidQueryError, extract_table_names, quote_identifier
 from ontario_data.formatting import format_records
 from ontario_data.server import READONLY, mcp
 from ontario_data.staleness import staleness_from_timestamps
@@ -104,7 +104,6 @@ def _visible_fields(result: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
-_TABLE_RE = re.compile(r'FROM\s+"([^"]+)"', re.IGNORECASE)
 _QUANTITY_PATTERNS = re.compile(
     r"(count|quantity|number|no_of|total|amount|exceedances|num_)",
     re.IGNORECASE,
@@ -122,7 +121,7 @@ def _generate_query_warnings(
     warnings: list[str] = []
 
     # Extract table name(s) from SQL
-    table_matches = _TABLE_RE.findall(sql)
+    table_matches = extract_table_names(sql)
 
     # 1. COUNT(*) when a quantity column exists
     if _COUNT_STAR_RE.search(sql) and table_matches:
@@ -300,7 +299,7 @@ def _run_cached_query(cache, sql: str) -> ToolResult:
                 parts.append(f"⚠ {w}")
 
         # --- Data provenance (Item 10) ---
-        table_names_in_sql = _TABLE_RE.findall(sql)
+        table_names_in_sql = extract_table_names(sql)
         if table_names_in_sql:
             try:
                 table_metas = cache.get_tables_metadata(table_names_in_sql)
@@ -355,7 +354,6 @@ async def query_cached(
     a "count" or "number_of" column). COUNT(*) counts rows, not quantities.
     Column names vary across resources in the same dataset — always DESCRIBE first.
     Use SELECT * RENAME ("old col" AS new_col) to normalize column names when joining across datasets.
-    Values containing semicolons should be matched with LIKE patterns, not = equality.
     Quote table names with double quotes in SQL.
 
     Args:

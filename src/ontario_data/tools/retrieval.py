@@ -365,7 +365,13 @@ async def cache_manage(
             raise ValueError("resource_id is required for 'remove' action")
         configs = get_lifespan_state(ctx)["portal_configs"]
         _, bare_id = parse_portal_id(resource_id, set(configs.keys()))
-        await asyncio.to_thread(cache.remove_resource, bare_id)
+        removed = await asyncio.to_thread(cache.remove_resource, bare_id)
+        if not removed:
+            return md_response(
+                status="not_cached",
+                resource_id=bare_id,
+                detail="Nothing was removed: this resource is not in the cache. Use cache_info to list what is.",
+            )
         return md_response(status="removed", resource_id=bare_id)
 
     elif action == "clear":

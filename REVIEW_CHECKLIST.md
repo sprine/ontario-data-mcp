@@ -162,7 +162,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
 - [x] done — **I7 — Portal errors silently dropped** in `list_organizations`,
   `list_topics`, `list_geo_datasets`. Report skipped portals like
   `search_datasets` does.
-- [ ] **I8 — Small items.**
+- [x] done — **I8 — Small items.**
   - `cache list --json` prints `[]` when empty.
   - Table detection for warnings/provenance also matches `JOIN` and unquoted
     `ds_`/`geo_` names (share one regex between `querying.py` and

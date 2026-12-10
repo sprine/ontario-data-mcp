@@ -6,13 +6,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from ontario_data.cache import CacheManager, InvalidQueryError, QuerySyntaxError
+from ontario_data.cache import CacheManager, InvalidQueryError, QuerySyntaxError, extract_table_names
 from ontario_data.staleness import parse_timestamp, staleness_from_timestamps
 
 logger = logging.getLogger("ontario_data.validate_results")
-
-# Regex for extracting table names from SQL — captures FROM and JOIN targets
-_TABLE_RE = re.compile(r'(?:FROM|JOIN)\s+"([^"]+)"', re.IGNORECASE)
 
 # --- Fact extraction regexes (applied sequentially) ---
 _PERCENTAGE_RE = re.compile(r"(\d[\d,]*\.?\d*)\s*%")
@@ -280,7 +277,7 @@ def _check_data_currency(
     no tables, so there is nothing to check.
     """
     steps: list[str] = []
-    table_names = list(dict.fromkeys(_TABLE_RE.findall(sql)))
+    table_names = extract_table_names(sql)
 
     if not table_names:
         steps.append("No table names found in SQL — data currency not checked.")

@@ -142,7 +142,6 @@ async def duckdb_sql_guide() -> str:
                 "Text columns that are entirely numeric are cast to DOUBLE at download time; "
                 "columns with markers like '<5' or leading zeros stay text — use TRY_CAST on those"
             ),
-            "Values containing semicolons break query_cached — use LIKE patterns instead of exact matches",
             "Use SUM(quantity_column) not COUNT(*) when rows represent aggregated counts",
             "Column names may vary across resources in the same dataset (e.g. TotalEV vs Total EV)",
         ],

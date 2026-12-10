@@ -110,6 +110,38 @@ def _tokens(sql: str) -> list[tuple[int, str]]:
     return out
 
 
+# Tables a query reads: the target of FROM or JOIN, either double-quoted (any
+# name) or unquoted when it carries one of the cache's own prefixes.
+_TABLE_REF_RE = re.compile(
+    r'\b(?:FROM|JOIN)\s+(?:"((?:[^"]|"")+)"|((?:ds|geo)_\w+))',
+    re.IGNORECASE,
+)
+# Names defined by the query itself: WITH name AS (...), name2 AS (...).
+_CTE_NAME_RE = re.compile(
+    r'(?:\bWITH\b|,)\s*(?:RECURSIVE\s+)?(?:"((?:[^"]|"")+)"|(\w+))\s*(?:\([^()]*\)\s*)?'
+    r"AS\s*(?:(?:NOT\s+)?MATERIALIZED\s*)?\(",
+    re.IGNORECASE,
+)
+
+
+def extract_table_names(sql: str) -> list[str]:
+    """Names of the cached tables a query reads, in order of first appearance.
+
+    Used for query warnings, data provenance and validation, which all need
+    the same answer. Finds FROM and JOIN targets, double-quoted or unquoted
+    ``ds_``/``geo_`` names (unquoted identifiers are case-insensitive in
+    DuckDB, so those are lower-cased), and leaves out names the query defines
+    itself as CTEs. A heuristic over the SQL text, not a parser: it is only
+    used to look tables up, never to decide what may run.
+    """
+    def _name(quoted: str, bare: str) -> str:
+        return quoted.replace('""', '"') if quoted else bare.lower()
+
+    ctes = {_name(q, b) for q, b in _CTE_NAME_RE.findall(sql)}
+    names = (_name(q, b) for q, b in _TABLE_REF_RE.findall(sql))
+    return list(dict.fromkeys(n for n in names if n not in ctes))
+
+
 def strip_trailing_semicolons(sql: str) -> str:
     """Drop a trailing ';' (and anything after it, which can only be more
     semicolons or comments once _validate_sql() has accepted the SQL)."""
@@ -685,7 +717,11 @@ class CacheManager:
                 for r in rows
             ]
 
-    def remove_resource(self, resource_id: str):
+    def remove_resource(self, resource_id: str) -> bool:
+        """Drop a cached resource's table and metadata.
+
+        Returns False when the resource was not cached (nothing removed).
+        """
         def _do(conn):
             conn.execute("BEGIN")
             try:
@@ -702,8 +738,9 @@ class CacheManager:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+            return result is not None
 
-        self._with_retry(_do)
+        return self._with_retry(_do)
 
     def remove_all(self):
         def _do(conn):

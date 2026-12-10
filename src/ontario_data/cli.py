@@ -54,11 +54,12 @@ def cmd_list(args: argparse.Namespace) -> None:
     cache = _make_cache(quiet=args.json)
     cached = cache.list_cached()
 
-    if not cached:
+    if not cached and not args.json:
         print("Cache is empty.")
         return
 
     if args.json:
+        # Always valid JSON: an empty cache is "[]", not a sentence.
         for item in cached:
             staleness = get_staleness_info(cache, item["resource_id"])
             item["is_stale"] = staleness["is_stale"] if staleness else None
