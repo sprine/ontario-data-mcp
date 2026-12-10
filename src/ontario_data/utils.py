@@ -21,7 +21,7 @@ __all__ = [
     "resolve_dataset", "resolve_resource_portal", "strip_internal_fields",
     "make_table_name", "make_geo_table_name", "require_cached", "infer_portal_from_table",
     "arcgis_guard", "is_arcgis_portal", "get_lifespan_state",
-    "fetch_bounded", "DownloadTooLargeError",
+    "fetch_bounded", "DownloadTooLargeError", "FiltersNotSupportedError",
 ]
 
 T = TypeVar("T")
@@ -40,6 +40,15 @@ class DatastoreNotAvailableError(Exception):
 class SpatialExtensionError(Exception):
     """Raised when DuckDB spatial extension is not available."""
     pass
+
+
+class FiltersNotSupportedError(Exception):
+    """Raised for a portal that cannot apply the filters a tool was given.
+
+    Raised inside a fan_out callback so the portal is reported as skipped
+    (with this message as the reason) instead of contributing unfiltered
+    results.
+    """
 
 
 def get_lifespan_state(ctx: Context) -> dict:

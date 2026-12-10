@@ -33,9 +33,11 @@ from fastmcp import Context
 from ontario_data.formatting import format_search_results, md_response
 from ontario_data.server import READONLY, mcp
 from ontario_data.utils import (
-    get_lifespan_state,
+    FiltersNotSupportedError,
     fan_out,
     get_deps,
+    get_lifespan_state,
+    is_arcgis_portal,
     resolve_dataset,
 )
 
@@ -61,6 +63,9 @@ async def search_datasets(
     Use get_resource_schema to check column types before writing queries.
 
     Searches fan out to all portals by default. Narrow to one portal with the portal param.
+    The organization, resource_format and update_frequency filters only work on
+    CKAN portals (Ontario, Toronto); ArcGIS Hub portals are skipped, and listed
+    as skipped, when any of them is set.
 
     Args:
         query: Search terms (e.g. "covid cases", "housing prices", "school enrollment")
@@ -91,6 +96,14 @@ async def search_datasets(
         filters["update_frequency"] = update_frequency
 
     async def _search_one(portal_key: str) -> dict:
+        if filters and is_arcgis_portal(ctx, portal_key):
+            # ArcGIS Hub search has no equivalent of these CKAN facets and
+            # would silently return unfiltered results next to the filtered
+            # CKAN ones. Report the portal as skipped instead.
+            raise FiltersNotSupportedError(
+                "filters not supported (organization, resource_format and "
+                "update_frequency only apply to CKAN portals)"
+            )
         ckan, _ = get_deps(ctx, portal_key)
         result = await ckan.package_search(
             query=query, filters=filters or None, sort=sort_by, rows=min(limit, 50),

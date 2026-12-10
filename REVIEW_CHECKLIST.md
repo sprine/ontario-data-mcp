@@ -101,7 +101,7 @@ Ground rules for every item:
 Implement from the code and public API documentation; tests use mocked HTTP.
 Say plainly in the commit message that the behaviour was not confirmed live.
 
-- [ ] **U1 — ArcGIS portals ignore filters.** `search_datasets` with
+- [x] done — **U1 — ArcGIS portals ignore filters.** `search_datasets` with
   `organization`/`resource_format`/`update_frequency` and `list_geo_datasets`
   mix unfiltered ArcGIS results with filtered CKAN ones.
   Fix: when CKAN-style filters are set, skip ArcGIS portals and report them as

@@ -140,7 +140,7 @@ All searches fan out to every portal by default — no need to select a portal. 
 
 | Tool | Description |
 |------|-------------|
-| `search_datasets` | Search for datasets across all portals (or narrow with `portal=`) |
+| `search_datasets` | Search for datasets across all portals (or narrow with `portal=`). The `organization`, `resource_format` and `update_frequency` filters apply to CKAN portals only; ArcGIS Hub portals are reported as skipped when one is set |
 | `list_portals` | List all available portals with platform type |
 | `list_organizations` | List government ministries with dataset counts |
 | `list_topics` | List all tags/topics in the catalogue |
@@ -202,7 +202,7 @@ All searches fan out to every portal by default — no need to select a portal. 
 |------|-------------|
 | `load_geodata` | Cache a geospatial resource (SHP, KML, GeoJSON) into DuckDB |
 | `spatial_query` | Run spatial queries against cached geospatial data |
-| `list_geo_datasets` | Find datasets containing geospatial resources |
+| `list_geo_datasets` | Find datasets containing geospatial resources (CKAN portals only) |
 
 </details>
 

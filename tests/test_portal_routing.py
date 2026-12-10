@@ -243,6 +243,70 @@ class TestSearchDatasetsFanOut:
         assert "ontario:ds1" in result
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("filter_kwargs", [
+        {"organization": "health"},
+        {"resource_format": "CSV"},
+        {"update_frequency": "monthly"},
+    ])
+    async def test_filters_skip_arcgis_portals(self, make_portal_context, filter_kwargs):
+        """U1: ArcGIS ignores CKAN filters, so its unfiltered hits must not be
+        mixed in with filtered CKAN results."""
+        from ontario_data.tools.discovery import search_datasets
+
+        def client(ds_id, title):
+            c = AsyncMock()
+            c.package_search.return_value = {
+                "count": 1,
+                "results": [{"id": ds_id, "title": title, "resources": [], "organization": {"title": "Org"}, "tags": []}],
+            }
+            return c
+
+        clients = {
+            "ontario": client("ds1", "Ontario Filtered"),
+            "toronto": client("ds2", "Toronto Filtered"),
+            "ottawa": client("ds3_0", "Ottawa Unfiltered"),
+            "waterloo": client("ds4_0", "Waterloo Unfiltered"),
+            "kitchener": client("ds5_0", "Kitchener Unfiltered"),
+            "region-waterloo": client("ds6_0", "Region Unfiltered"),
+        }
+        ctx = make_portal_context(portal_clients=clients)
+        result = await search_datasets(query="transit", ctx=ctx, **filter_kwargs)
+
+        assert "Ontario Filtered" in result and "Toronto Filtered" in result
+        assert "Unfiltered" not in result
+        assert "2 portals" in result
+        for name in ("Ottawa Open Data", "City of Waterloo Open Data",
+                     "City of Kitchener Open Data", "Region of Waterloo Open Data"):
+            assert f"*Skipped {name}:* filters not supported" in result
+        for key in ("ottawa", "waterloo", "kitchener", "region-waterloo"):
+            clients[key].package_search.assert_not_called()
+        assert clients["ontario"].package_search.call_args.kwargs["filters"]
+
+    @pytest.mark.asyncio
+    async def test_no_filters_still_searches_arcgis(self, make_portal_context):
+        from ontario_data.tools.discovery import search_datasets
+
+        ottawa = AsyncMock()
+        ottawa.package_search.return_value = {
+            "count": 1,
+            "results": [{"id": "ds3_0", "title": "OC Transpo", "resources": [], "organization": {"title": "Ottawa"}, "tags": []}],
+        }
+        ctx = make_portal_context(portal_clients={"ottawa": ottawa})
+        result = await search_datasets(query="transit", portal="ottawa", ctx=ctx)
+        assert "OC Transpo" in result
+        assert "filters not supported" not in result
+
+    @pytest.mark.asyncio
+    async def test_filter_with_arcgis_portal_param_explains(self, make_portal_context):
+        from ontario_data.tools.discovery import search_datasets
+
+        ottawa = AsyncMock()
+        ctx = make_portal_context(portal_clients={"ottawa": ottawa})
+        result = await search_datasets(query="transit", portal="ottawa", resource_format="CSV", ctx=ctx)
+        assert "*Skipped Ottawa Open Data:* filters not supported" in result
+        ottawa.package_search.assert_not_called()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("kwargs", [{}, {"query": ""}, {"query": "   "}, {"q": " "}, {"organization": "health"}])
     async def test_empty_query_returns_friendly_message(self, make_portal_context, kwargs):
         """B2: this used to raise TypeError (positional arg to md_response)."""
@@ -305,3 +369,45 @@ class TestMakeTableNamePortalPrefix:
         ont = make_table_name("transit", "abcd1234", portal="ontario")
         tor = make_table_name("transit", "abcd1234", portal="toronto")
         assert ont != tor
+
+
+class TestListGeoDatasetsPortals:
+    """U1: list_geo_datasets is a CKAN res_format search."""
+
+    def _ckan(self, ds_id):
+        c = AsyncMock()
+        c.package_search.return_value = {
+            "count": 1,
+            "results": [{
+                "id": ds_id, "title": f"Geo {ds_id}", "organization": {"title": "Org"},
+                "resources": [{"id": "r1", "name": "shape", "format": "SHP", "size": 1}],
+            }],
+        }
+        return c
+
+    @pytest.mark.asyncio
+    async def test_only_ckan_portals_are_queried(self, make_portal_context):
+        from ontario_data.tools.geospatial import list_geo_datasets
+
+        arcgis = {k: AsyncMock() for k in ("ottawa", "waterloo", "kitchener", "region-waterloo")}
+        clients = {"ontario": self._ckan("a"), "toronto": self._ckan("b"), **arcgis}
+        ctx = make_portal_context(portal_clients=clients)
+        result = await list_geo_datasets(format_filter="SHP", ctx=ctx)
+
+        assert "ontario:a" in result and "toronto:b" in result
+        assert "**total:** 2" in result
+        assert "Searched CKAN portals only (Ontario Open Data, Toronto Open Data)" in result
+        assert "ottawa, waterloo, kitchener, region-waterloo" in result
+        for client in arcgis.values():
+            client.package_search.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_arcgis_portal_param(self, make_portal_context):
+        from ontario_data.tools.geospatial import list_geo_datasets
+
+        ottawa = AsyncMock()
+        ctx = make_portal_context(portal_clients={"ottawa": ottawa})
+        result = await list_geo_datasets(portal="ottawa", ctx=ctx)
+        assert "**total:** 0" in result
+        assert "ArcGIS Hub portals (ottawa) cannot be filtered" in result
+        ottawa.package_search.assert_not_called()

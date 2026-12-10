@@ -20,7 +20,9 @@ Why separate from the main retrieval/query tools?
   the spatial extension is available and gives a clear error if not; (3) it
   accepts geographic parameters (lat/lng, radius_km, bbox) rather than raw SQL.
 - ``list_geo_datasets`` — searches specifically for datasets with spatial resource
-  formats (SHP, KML, GeoJSON, WMS, WFS). Kept separate from ``search_datasets``
+  formats (SHP, KML, GeoJSON) on the CKAN portals. ArcGIS Hub portals cannot
+  be filtered by resource format, so they are not searched and the response
+  says so. Kept separate from ``search_datasets``
   because spatial format filtering requires awareness of which format strings
   indicate geographic data — the model would need to know to pass
   resource_format="SHP" OR "KML" OR "GEOJSON" etc. to search_datasets, and
@@ -46,6 +48,7 @@ from ontario_data.formatting import format_records, md_response
 from ontario_data.utils import (
     MAX_DOWNLOAD_BYTES,
     DownloadTooLargeError,
+    FiltersNotSupportedError,
     fetch_bounded,
     SpatialExtensionError,
     get_lifespan_state,
@@ -354,14 +357,23 @@ async def list_geo_datasets(
 ) -> str:
     """Find all datasets that contain geospatial resources (SHP, KML, GeoJSON).
 
+    Only CKAN portals (Ontario, Toronto) are searched: the lookup filters on
+    resource format, which ArcGIS Hub portals cannot do. The response says
+    which portals were searched.
+
     Args:
         format_filter: Filter to specific format: "SHP", "KML", "GEOJSON", or None for all
         limit: Max results per portal
         portal: Narrow to one portal. Default: all portals.
     """
     geo_formats = [format_filter.upper()] if format_filter else ["SHP", "KML", "GEOJSON"]
+    configs = get_lifespan_state(ctx)["portal_configs"]
 
     async def _list_geo(portal_key: str) -> list[dict]:
+        if is_arcgis_portal(ctx, portal_key):
+            # The search is a CKAN res_format filter; ArcGIS Hub would ignore
+            # it and return arbitrary datasets.
+            raise FiltersNotSupportedError("resource-format filter not supported")
         ckan, _ = get_deps(ctx, portal_key)
         datasets = []
         seen_ids = set()
@@ -385,8 +397,22 @@ async def list_geo_datasets(
 
     raw = await fan_out(ctx, portal, _list_geo)
     all_datasets = []
-    for _, result, error in raw:
-        if result and not error:
-            all_datasets.extend(result)
+    searched = []
+    not_searched = []
+    for portal_key, result, error in raw:
+        if error is None:
+            searched.append(portal_key)
+            all_datasets.extend(result or [])
+        elif is_arcgis_portal(ctx, portal_key):
+            not_searched.append(portal_key)
 
-    return md_response(total=len(all_datasets), datasets=all_datasets[:limit])
+    ckan_names = ", ".join(configs[k].name for k in searched) or "none"
+    note = f"Searched CKAN portals only ({ckan_names})."
+    if not_searched:
+        note += (
+            f" ArcGIS Hub portals ({', '.join(not_searched)}) cannot be filtered by "
+            f"resource format and were not searched; use search_datasets with a "
+            f"portal parameter to browse them."
+        )
+
+    return md_response(total=len(all_datasets), searched=note, datasets=all_datasets[:limit])
