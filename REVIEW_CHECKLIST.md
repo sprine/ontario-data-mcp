@@ -142,7 +142,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
   Accept: suite runs in well under 30 s offline with no failures.
 - [x] done — **T3 — No CI.** Add `.github/workflows/tests.yml`: ruff + pytest on
   Python 3.10–3.13 via uv, on push and pull request.
-- [ ] **T4 — 80 ruff errors, no config.** Add a `[tool.ruff]` section and a
+- [x] done — **T4 — 80 ruff errors, no config.** Add a `[tool.ruff]` section and a
   `ruff` dev dependency; fix the findings (no blanket ignores beyond what the
   intentional `E402` tool-registration imports need).
 - [ ] **I1 — Blocking calls on the event loop.** Move DuckDB queries, pandas /

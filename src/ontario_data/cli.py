@@ -10,7 +10,9 @@ import json
 import sys
 from datetime import datetime, timezone
 
-from ontario_data.cache import CacheManager
+import duckdb
+
+from ontario_data.cache import CacheManager, InvalidQueryError
 from ontario_data.portals import PORTALS, PortalType
 from ontario_data.staleness import get_staleness_info
 from ontario_data.utils import infer_portal_from_table, parse_portal_id
@@ -97,7 +99,7 @@ def cmd_query(args: argparse.Namespace) -> None:
     cache = _make_cache()
     try:
         results = cache.query(args.sql)
-    except Exception as e:
+    except (InvalidQueryError, duckdb.Error) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 

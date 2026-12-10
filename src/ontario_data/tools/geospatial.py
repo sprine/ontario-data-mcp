@@ -37,31 +37,35 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import os
 import zipfile
 
+import duckdb
 from fastmcp import Context
 
 from ontario_data.cache import quote_identifier
-from ontario_data.server import READONLY, mcp
 from ontario_data.formatting import format_records, md_response
+from ontario_data.server import READONLY, mcp
 from ontario_data.utils import (
     MAX_DOWNLOAD_BYTES,
     DownloadTooLargeError,
     FiltersNotSupportedError,
-    fetch_bounded,
     SpatialExtensionError,
-    get_lifespan_state,
     arcgis_guard,
     fan_out,
+    fetch_bounded,
     get_cache,
     get_deps,
+    get_lifespan_state,
     is_arcgis_portal,
     make_geo_table_name,
     parse_portal_id,
     require_cached,
     resolve_resource_portal,
 )
+
+logger = logging.getLogger("ontario_data.geospatial")
 
 # Caps for zipped shapefiles. The download itself is already limited to
 # MAX_DOWNLOAD_BYTES by fetch_bounded, but a small archive can declare (and
@@ -416,15 +420,15 @@ async def spatial_query(
         try:
             total = cache.execute_sql(f'SELECT COUNT(*) FROM {table} WHERE geometry_wkt IS NOT NULL')[0][0]
             if total > 0:
-                context = f"No features found"
+                context = "No features found"
                 if operation == "within_radius":
                     context += f" within {radius_km}km of ({latitude}, {longitude})"
                 elif operation == "contains_point":
                     context += f" containing point ({latitude}, {longitude})"
                 context += f". The table has {total:,} features with geometry."
                 parts.append(context)
-        except Exception:
-            pass
+        except duckdb.Error as exc:
+            logger.debug("Could not count features in %s: %s", table, exc)
         return "\n".join(parts)
 
     return format_records(records, row_count=len(records))

@@ -9,7 +9,6 @@ import pytest
 
 from ontario_data.arcgis_client import ArcGISHubClient
 
-
 pytestmark = pytest.mark.live
 
 

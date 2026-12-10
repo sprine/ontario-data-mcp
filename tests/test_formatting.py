@@ -51,7 +51,7 @@ class TestMdTable:
         """Extra columns are silently dropped."""
         result = md_table(["A", "B"], [["x", "y", "z"]])
         lines = result.strip().split("\n")
-        assert "| x | y |" == lines[2]
+        assert lines[2] == "| x | y |"
 
 
 class TestMdResponse:
@@ -215,7 +215,10 @@ class TestFormatSearchResults:
                 "portal_name": "Ontario Open Data",
                 "total_count": 500,
                 "returned": 5,
-                "datasets": [{"id": f"ontario:ds{i}", "title": f"Dataset {i}", "organization": "", "formats": ["CSV"]} for i in range(5)],
+                "datasets": [
+                    {"id": f"ontario:ds{i}", "title": f"Dataset {i}", "organization": "", "formats": ["CSV"]}
+                    for i in range(5)
+                ],
             }
         ]
         result = format_search_results(query="water", portals_searched=1, results=results, skipped=[])

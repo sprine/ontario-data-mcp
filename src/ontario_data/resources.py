@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 
+import duckdb
 from fastmcp import Context
 
 from ontario_data.cache import quote_identifier
 from ontario_data.portals import PORTALS
 from ontario_data.server import mcp
-from ontario_data.utils import get_lifespan_state, get_cache, get_deps, parse_portal_id, resolve_dataset
+from ontario_data.utils import get_cache, get_deps, get_lifespan_state, parse_portal_id, resolve_dataset
 
 
 @mcp.resource("ontario://cache/index")
@@ -62,7 +63,7 @@ async def portal_stats(ctx: Context) -> str:
                     for o in top_orgs
                 ],
             })
-        except Exception:
+        except Exception:  # noqa: BLE001 - an unreachable portal is listed with an error, not fatal
             portals.append({
                 "portal": portal_key,
                 "name": config.name,
@@ -87,13 +88,13 @@ async def schema_resource(table_name: str, ctx: Context) -> str:
     # Get column info
     try:
         columns = cache.execute_sql_dict(f"DESCRIBE {table}")
-    except Exception:
+    except duckdb.Error:
         return not_found
 
     # Get sample rows
     try:
         samples = cache.execute_sql_dict(f"SELECT * FROM {table} LIMIT 3")
-    except Exception:
+    except duckdb.Error:
         samples = []
 
     fields = []

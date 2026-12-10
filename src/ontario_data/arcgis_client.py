@@ -84,12 +84,12 @@ class ArcGISHubClient:
         resp.raise_for_status()
         try:
             data = resp.json()
-        except ValueError:
+        except ValueError as exc:
             raise httpx.DecodingError(
                 f"package_search returned non-JSON response "
                 f"(HTTP {resp.status_code}, "
                 f"content-type: {resp.headers.get('content-type', 'unknown')})"
-            )
+            ) from exc
 
         results = []
         for feature in data.get("features", []):
@@ -171,19 +171,19 @@ class ArcGISHubClient:
         resp.raise_for_status()
         try:
             body = resp.json()
-        except ValueError:
+        except ValueError as exc:
             raise httpx.DecodingError(
                 f"package_show returned non-JSON response for '{id}' "
                 f"(HTTP {resp.status_code}, "
                 f"content-type: {resp.headers.get('content-type', 'unknown')})"
-            )
+            ) from exc
         try:
             attrs = body["data"]["attributes"]
-        except (KeyError, TypeError):
+        except (KeyError, TypeError) as exc:
             raise httpx.DecodingError(
                 f"package_show for '{id}' returned unexpected structure "
                 f"(missing data.attributes)"
-            )
+            ) from exc
 
         tags_raw = attrs.get("tags") or []
         tags = [{"name": t} for t in tags_raw] if isinstance(tags_raw, list) else []
@@ -264,7 +264,7 @@ class ArcGISHubClient:
 
     # ── Download support ───────────────────────────────────────────
 
-    _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+    _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
     async def get_download_url(self, dataset_id: str, fmt: str = "csv") -> str | None:
         """Try to get a bulk download URL from the Downloads API.

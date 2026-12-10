@@ -46,14 +46,14 @@ from fastmcp import Context
 
 from ontario_data.cache import quote_identifier
 from ontario_data.ckan_client import CKANClient
+from ontario_data.formatting import md_response
 from ontario_data.server import DESTRUCTIVE, READONLY, mcp
 from ontario_data.staleness import compute_expires_at, get_staleness_info
-from ontario_data.formatting import md_response
 from ontario_data.utils import (
     fetch_bounded,
-    get_lifespan_state,
     get_cache,
     get_deps,
+    get_lifespan_state,
     infer_portal_from_table,
     is_arcgis_portal,
     make_table_name,
@@ -233,7 +233,10 @@ async def download_resource(
             row_count=meta["row_count"],
             downloaded_at=str(meta["downloaded_at"]),
             staleness=staleness,
-            hint=f"Ready to query: SELECT * FROM {quote_identifier(table_name)} LIMIT 10. Use refresh_cache(resource_id=...) to re-download.",
+            hint=(
+                f"Ready to query: SELECT * FROM {quote_identifier(table_name)} LIMIT 10. "
+                "Use refresh_cache(resource_id=...) to re-download."
+            ),
             **_type_conversion_fields(meta.get("type_warnings")),
         )
 
@@ -405,7 +408,7 @@ async def refresh_cache(
                 "new_row_count": len(df),
                 "detail": "incomplete - see warning" if warning else "",
             })
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - one failing resource must not abort the batch
             # Same keys as the success rows: md_response builds the table
             # header from the first row, so a differing "error" key vanished
             # whenever a successful refresh came first.

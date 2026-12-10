@@ -10,7 +10,6 @@ from typing import Any
 
 import httpx
 
-
 logger = logging.getLogger("ontario_data.ckan")
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -169,12 +168,12 @@ class CKANClient:
                 response.raise_for_status()
                 try:
                     data = response.json()
-                except ValueError:
+                except ValueError as exc:
                     raise CKANError(
                         f"{action} returned non-JSON response "
                         f"(HTTP {response.status_code}, "
                         f"content-type: {response.headers.get('content-type', 'unknown')})"
-                    )
+                    ) from exc
                 if not data.get("success"):
                     error = data.get("error", {})
                     msg = error.get("message", str(error))

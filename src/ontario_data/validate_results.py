@@ -350,8 +350,8 @@ def validate(sql: str, claim: str, cache: CacheManager) -> ValidationResult:
     stability_valid, stability_steps = _check_data_stability(sql, cache, query_started_at)
 
     # Combine results
-    all_steps = ["**Check 1 — Claim vs Query Results:**"] + claim_steps
-    all_steps += ["", "**Check 2 — Data Stability:**"] + stability_steps
+    all_steps = ["**Check 1 — Claim vs Query Results:**", *claim_steps]
+    all_steps += ["", "**Check 2 — Data Stability:**", *stability_steps]
 
     # Overall verdict
     if claim_valid is False or stability_valid is False:

@@ -37,10 +37,10 @@ from fastmcp.tools.tool import ToolResult
 from ontario_data.formatting import md_response
 from ontario_data.server import READONLY, mcp
 from ontario_data.utils import (
-    get_lifespan_state,
     arcgis_guard,
     fan_out,
     get_deps,
+    get_lifespan_state,
     is_arcgis_portal,
     parse_portal_id,
     resolve_dataset,
@@ -88,7 +88,7 @@ async def get_dataset_info(
     Args:
         dataset_id: Prefixed dataset ID (e.g. "toronto:ttc-ridership") or bare ID
     """
-    portal, bare_id, ds = await resolve_dataset(ctx, dataset_id)
+    portal, _bare_id, ds = await resolve_dataset(ctx, dataset_id)
     _, cache = get_deps(ctx, portal)
     if not cache.get_dataset_metadata(ds["id"]):
         cache.store_dataset_metadata(ds["id"], ds)
@@ -133,7 +133,7 @@ async def list_resources(
     Args:
         dataset_id: Prefixed dataset ID (e.g. "toronto:ttc-ridership") or bare ID
     """
-    portal, bare_id, ds = await resolve_dataset(ctx, dataset_id)
+    portal, _bare_id, ds = await resolve_dataset(ctx, dataset_id)
 
     resources = []
     for r in ds.get("resources", []):
@@ -207,7 +207,10 @@ async def get_resource_schema(
                 "resource_id": bare_id,
                 "datastore_active": False,
                 "format": fmt,
-                "hint": f"This {fmt} resource has no datastore. Use download_resource to cache it locally, then query_cached to analyze.",
+                "hint": (
+                    f"This {fmt} resource has no datastore. Use download_resource "
+                    "to cache it locally, then query_cached to analyze."
+                ),
             }
         result = await ckan.datastore_search(bare_id, limit=sample_size)
         fields = []
@@ -252,10 +255,10 @@ async def compare_datasets(
     """
     comparisons = []
     for ds_id in dataset_ids[:5]:
-        portal, bare_id, ds = await resolve_dataset(ctx, ds_id)
+        portal, _bare_id, ds = await resolve_dataset(ctx, ds_id)
 
         resources = ds.get("resources", [])
-        formats = sorted(set(r.get("format", "").upper() for r in resources if r.get("format")))
+        formats = sorted({r.get("format", "").upper() for r in resources if r.get("format")})
         comparisons.append({
             "id": f"{portal}:{ds['id']}",
             "title": ds.get("title"),

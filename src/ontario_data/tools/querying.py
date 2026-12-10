@@ -37,26 +37,27 @@ import logging
 import re
 from typing import Any
 
+import duckdb
 from fastmcp import Context
 from fastmcp.tools.tool import ToolResult
-
-logger = logging.getLogger("ontario_data.querying")
 
 from ontario_data.cache import InvalidQueryError, quote_identifier, strip_trailing_semicolons
 from ontario_data.formatting import format_records
 from ontario_data.server import READONLY, mcp
 from ontario_data.staleness import staleness_from_timestamps
 from ontario_data.utils import (
-    get_lifespan_state,
     arcgis_guard,
     fan_out,
     get_cache,
     get_deps,
+    get_lifespan_state,
     is_arcgis_portal,
     parse_portal_id,
     strip_internal_fields,
     unwrap_first_match,
 )
+
+logger = logging.getLogger("ontario_data.querying")
 
 MAX_QUERY_ROWS = 2000
 
@@ -93,6 +94,15 @@ _QUERY_CACHED_OUTPUT_SCHEMA = {
 
 _COUNT_STAR_RE = re.compile(r"\bCOUNT\s*\(\s*\*\s*\)", re.IGNORECASE)
 _GROUP_BY_RE = re.compile(r"\bGROUP\s+BY\b", re.IGNORECASE)
+def _visible_fields(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Field name/type pairs of a datastore result, without CKAN's internal `_id`-style columns."""
+    return [
+        {"name": f["id"], "type": f.get("type")}
+        for f in result.get("fields", [])
+        if not f["id"].startswith("_")
+    ]
+
+
 _TABLE_RE = re.compile(r'FROM\s+"([^"]+)"', re.IGNORECASE)
 _QUANTITY_PATTERNS = re.compile(
     r"(count|quantity|number|no_of|total|amount|exceedances|num_)",
@@ -202,7 +212,7 @@ async def query_resource(
         results = await fan_out(ctx, None, _query, first_match=True)
         _, result = unwrap_first_match(results, bare_id, "Resource")
 
-    field_info = [{"name": f["id"], "type": f.get("type")} for f in result.get("fields", []) if not f["id"].startswith("_")]
+    field_info = _visible_fields(result)
     clean_records = strip_internal_fields(result.get("records", []))
 
     return format_records(clean_records, row_count=len(clean_records), total=result.get("total", 0), fields=field_info)
@@ -232,7 +242,7 @@ async def sql_query(
         return arcgis_guard("", alternative="download_resource + query_cached")
 
     result = await ckan.datastore_sql(sql)
-    field_info = [{"name": f["id"], "type": f.get("type")} for f in result.get("fields", []) if not f["id"].startswith("_")]
+    field_info = _visible_fields(result)
     clean_records = strip_internal_fields(result.get("records", []))
 
     return format_records(clean_records, row_count=len(clean_records), fields=field_info)
@@ -270,7 +280,7 @@ async def query_cached(
                 inner = strip_trailing_semicolons(sql)
                 count_row = cache.execute_sql(f"SELECT COUNT(*) FROM (\n{inner}\n)")
                 truncated_total = count_row[0][0]
-            except Exception:
+            except (duckdb.Error, InvalidQueryError):
                 truncated_total = len(results)
             results = results[:MAX_QUERY_ROWS]
 
@@ -317,10 +327,7 @@ async def query_cached(
                     # with an aware "now" here used to raise TypeError, which
                     # the except below swallowed along with the whole line.
                     staleness = staleness_from_timestamps(tm["downloaded_at"], tm.get("expires_at"))
-                    if staleness is None:
-                        status = "unknown"
-                    else:
-                        status = "**stale**" if staleness["is_stale"] else "fresh"
+                    status = "unknown" if staleness is None else "**stale**" if staleness["is_stale"] else "fresh"
                     parts.append(
                         f"\n**Source:** `{tm['table_name']}` | "
                         f"Resource: `{tm['resource_id']}` | "
@@ -379,7 +386,9 @@ async def preview_data(
         results = await fan_out(ctx, None, _preview, first_match=True)
         _, result = unwrap_first_match(results, bare_id, "Resource")
 
-    field_info = [{"name": f["id"], "type": f.get("type")} for f in result.get("fields", []) if not f["id"].startswith("_")]
+    field_info = _visible_fields(result)
     clean_records = strip_internal_fields(result.get("records", []))
 
-    return format_records(clean_records, row_count=len(clean_records), total=result.get("total", 0), preview=True, fields=field_info)
+    return format_records(
+        clean_records, row_count=len(clean_records), total=result.get("total", 0), preview=True, fields=field_info,
+    )

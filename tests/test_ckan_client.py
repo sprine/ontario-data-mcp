@@ -1,6 +1,7 @@
-import pytest
 import httpx
+import pytest
 import respx
+
 from ontario_data.ckan_client import CKANClient
 
 BASE_URL = "https://data.ontario.ca"
@@ -327,7 +328,7 @@ class TestHttpErrorBodies:
             "success": False,
             "error": {"__type": "Validation Error", "query": ['column "yeer" does not exist']},
         }))
-        with pytest.raises(CKANError, match='HTTP 400.*column "yeer" does not exist'):
+        with pytest.raises(CKANError, match=r'HTTP 400.*column "yeer" does not exist'):
             await client.datastore_sql('SELECT yeer FROM "r1"')
 
     @respx.mock

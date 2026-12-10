@@ -18,13 +18,29 @@ if TYPE_CHECKING:
 
 # Re-export for consumers
 __all__ = [
-    "ResourceNotCachedError", "DatastoreNotAvailableError", "SpatialExtensionError",
-    "get_deps", "get_cache", "parse_portal_id", "fan_out", "unwrap_first_match",
-    "resolve_dataset", "resolve_resource_portal", "strip_internal_fields",
-    "make_table_name", "make_geo_table_name", "require_cached", "infer_portal_from_table",
-    "arcgis_guard", "is_arcgis_portal", "get_lifespan_state",
-    "fetch_bounded", "DownloadTooLargeError", "FiltersNotSupportedError",
-    "PortalError", "is_transient_error",
+    "DatastoreNotAvailableError",
+    "DownloadTooLargeError",
+    "FiltersNotSupportedError",
+    "PortalError",
+    "ResourceNotCachedError",
+    "SpatialExtensionError",
+    "arcgis_guard",
+    "fan_out",
+    "fetch_bounded",
+    "get_cache",
+    "get_deps",
+    "get_lifespan_state",
+    "infer_portal_from_table",
+    "is_arcgis_portal",
+    "is_transient_error",
+    "make_geo_table_name",
+    "make_table_name",
+    "parse_portal_id",
+    "require_cached",
+    "resolve_dataset",
+    "resolve_resource_portal",
+    "strip_internal_fields",
+    "unwrap_first_match",
 ]
 
 T = TypeVar("T")
@@ -32,17 +48,14 @@ T = TypeVar("T")
 
 class ResourceNotCachedError(Exception):
     """Raised when a tool requires cached data that doesn't exist."""
-    pass
 
 
 class DatastoreNotAvailableError(Exception):
     """Raised when a resource has no datastore."""
-    pass
 
 
 class SpatialExtensionError(Exception):
     """Raised when DuckDB spatial extension is not available."""
-    pass
 
 
 class FiltersNotSupportedError(Exception):
@@ -167,10 +180,7 @@ async def fan_out(
     """
     configs = get_lifespan_state(ctx)["portal_configs"]
 
-    if portal:
-        keys = [portal]
-    else:
-        keys = list(configs.keys())
+    keys = [portal] if portal else list(configs.keys())
 
     if first_match:
         errors: list[tuple[str, None, str]] = []
@@ -178,7 +188,7 @@ async def fan_out(
             try:
                 result = await fn(key)
                 return [(key, result, None)]
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - any portal failure becomes an error entry
                 errors.append((key, None, PortalError.from_exception(exc)))
         return errors
 
@@ -187,7 +197,7 @@ async def fan_out(
         try:
             result = await fn(key)
             return (key, result, None)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - any portal failure becomes an error entry
             return (key, None, PortalError.from_exception(exc))
 
     return list(await asyncio.gather(*[_safe(k) for k in keys]))
@@ -359,7 +369,6 @@ def require_cached(cache: CacheManager, resource_id: str) -> str:
 
 class DownloadTooLargeError(Exception):
     """Raised when a remote file exceeds the configured download cap."""
-    pass
 
 
 MAX_DOWNLOAD_BYTES = int(float(os.environ.get("ONTARIO_DATA_MAX_DOWNLOAD_MB", "500")) * 1024 * 1024)

@@ -1,7 +1,8 @@
-import pytest
-import pandas as pd
-from ontario_data.cache import CacheManager, InvalidQueryError
 import duckdb
+import pandas as pd
+import pytest
+
+from ontario_data.cache import CacheManager, InvalidQueryError
 
 
 @pytest.fixture

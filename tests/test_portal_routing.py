@@ -38,7 +38,7 @@ class TestGetDeps:
         ctx = make_portal_context(
             portal_clients={"toronto": toronto_ckan},
         )
-        client, cache = get_deps(ctx, portal="toronto")
+        client, _cache = get_deps(ctx, portal="toronto")
         assert client is toronto_ckan
 
     def test_unknown_portal_raises(self, make_portal_context):
@@ -52,7 +52,7 @@ class TestGetDeps:
         from ontario_data.utils import get_deps
 
         ctx = make_portal_context(portal_clients={})
-        client, cache = get_deps(ctx, portal="ontario")
+        _client, _cache = get_deps(ctx, portal="ontario")
         state = ctx.lifespan_context
         assert "ontario" in state["portal_clients"]
 
@@ -61,7 +61,7 @@ class TestGetDeps:
         from ontario_data.utils import get_deps
 
         ctx = make_portal_context(portal_clients={})
-        client, cache = get_deps(ctx, portal="ottawa")
+        client, _cache = get_deps(ctx, portal="ottawa")
         assert isinstance(client, ArcGISHubClient)
 
 
@@ -173,17 +173,29 @@ class TestSearchDatasetsFanOut:
         ontario_ckan = AsyncMock()
         ontario_ckan.package_search.return_value = {
             "count": 1,
-            "results": [{"id": "ds1", "title": "Ontario Transit", "resources": [], "organization": {"title": "MTO"}, "tags": []}],
+            "results": [
+                {
+                    "id": "ds1", "title": "Ontario Transit", "resources": [],
+                    "organization": {"title": "MTO"}, "tags": [],
+                },
+            ],
         }
         toronto_ckan = AsyncMock()
         toronto_ckan.package_search.return_value = {
             "count": 2,
-            "results": [{"id": "ds2", "title": "TTC Routes", "resources": [], "organization": {"title": "TTC"}, "tags": []}],
+            "results": [
+                {"id": "ds2", "title": "TTC Routes", "resources": [], "organization": {"title": "TTC"}, "tags": []},
+            ],
         }
         ottawa_arcgis = AsyncMock()
         ottawa_arcgis.package_search.return_value = {
             "count": 1,
-            "results": [{"id": "ds3_0", "title": "OC Transpo", "resources": [], "organization": {"title": "City of Ottawa"}, "tags": []}],
+            "results": [
+                {
+                    "id": "ds3_0", "title": "OC Transpo", "resources": [],
+                    "organization": {"title": "City of Ottawa"}, "tags": [],
+                },
+            ],
         }
 
         ctx = make_portal_context(
@@ -202,7 +214,9 @@ class TestSearchDatasetsFanOut:
         toronto_ckan = AsyncMock()
         toronto_ckan.package_search.return_value = {
             "count": 1,
-            "results": [{"id": "ds2", "title": "TTC Routes", "resources": [], "organization": {"title": "TTC"}, "tags": []}],
+            "results": [
+                {"id": "ds2", "title": "TTC Routes", "resources": [], "organization": {"title": "TTC"}, "tags": []},
+            ],
         }
 
         ctx = make_portal_context(portal_clients={"toronto": toronto_ckan})
@@ -257,7 +271,9 @@ class TestSearchDatasetsFanOut:
             c = AsyncMock()
             c.package_search.return_value = {
                 "count": 1,
-                "results": [{"id": ds_id, "title": title, "resources": [], "organization": {"title": "Org"}, "tags": []}],
+                "results": [
+                    {"id": ds_id, "title": title, "resources": [], "organization": {"title": "Org"}, "tags": []},
+                ],
             }
             return c
 
@@ -289,7 +305,12 @@ class TestSearchDatasetsFanOut:
         ottawa = AsyncMock()
         ottawa.package_search.return_value = {
             "count": 1,
-            "results": [{"id": "ds3_0", "title": "OC Transpo", "resources": [], "organization": {"title": "Ottawa"}, "tags": []}],
+            "results": [
+                {
+                    "id": "ds3_0", "title": "OC Transpo", "resources": [],
+                    "organization": {"title": "Ottawa"}, "tags": [],
+                },
+            ],
         }
         ctx = make_portal_context(portal_clients={"ottawa": ottawa})
         result = await search_datasets(query="transit", portal="ottawa", ctx=ctx)

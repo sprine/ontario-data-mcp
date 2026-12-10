@@ -4,12 +4,11 @@ import json
 import logging
 import os
 import re
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from typing import Any
-
-import threading
 
 import duckdb
 import pandas as pd
@@ -22,7 +21,6 @@ _QUERY_MEMORY_LIMIT = os.environ.get("ONTARIO_DATA_QUERY_MEMORY_LIMIT", "2GB")
 
 class InvalidQueryError(Exception):
     """Raised for invalid or unsafe SQL queries."""
-    pass
 
 
 class QuerySyntaxError(InvalidQueryError):
@@ -159,7 +157,7 @@ def _explained_statement(sql: str, tokens: list[tuple[int, str]]) -> str:
         after = tokens[close + 1:] if close is not None else []
         # "(...)" followed by more SQL is an option list; on its own it is a
         # parenthesised query.
-        rest = after if after else tokens[1:]
+        rest = after or tokens[1:]
     else:
         rest = tokens[1:]
     return sql[rest[0][0]:] if rest else ""
@@ -335,10 +333,8 @@ class CacheManager:
                 )
             """)
             # Migration: add type_warnings column if missing
-            try:
+            with suppress(duckdb.CatalogException):  # column already exists
                 conn.execute("ALTER TABLE _cache_metadata ADD COLUMN type_warnings JSON")
-            except Exception:
-                pass  # column already exists
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS _dataset_metadata (
                     dataset_id VARCHAR PRIMARY KEY,
@@ -609,7 +605,8 @@ class CacheManager:
                 size = size_row[0] if size_row else 0
                 conn.execute(
                     """INSERT INTO _cache_metadata
-                       (resource_id, dataset_id, table_name, downloaded_at, row_count, size_bytes, source_url, type_warnings)
+                       (resource_id, dataset_id, table_name, downloaded_at,
+                        row_count, size_bytes, source_url, type_warnings)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                     [
                         resource_id, dataset_id, table_name, now, len(df), int(size),
@@ -758,19 +755,16 @@ class CacheManager:
                 description = result.description
                 columns = [desc[0] for desc in description]
                 type_names = [str(desc[1]) for desc in description]
-                if max_rows is not None:
-                    raw_rows = result.fetchmany(max_rows + 1)
-                else:
-                    raw_rows = result.fetchall()
+                raw_rows = result.fetchmany(max_rows + 1) if max_rows is not None else result.fetchall()
             except duckdb.InterruptException:
                 raise InvalidQueryError(
                     f"Query exceeded {self.QUERY_TIMEOUT}s timeout. "
                     f"Simplify the query or add filters to reduce the result set."
-                )
+                ) from None
             finally:
                 timer.cancel()
-            rows = [dict(zip(columns, row)) for row in raw_rows]
-            fields = [{"name": col, "type": typ} for col, typ in zip(columns, type_names)]
+            rows = [dict(zip(columns, row, strict=False)) for row in raw_rows]
+            fields = [{"name": col, "type": typ} for col, typ in zip(columns, type_names, strict=False)]
             return rows, fields
 
     def update_expires_at(self, resource_id: str, expires_at: datetime):
@@ -826,7 +820,7 @@ class CacheManager:
             result = conn.execute(sql, params or [])
             columns = [desc[0] for desc in result.description]
             rows = result.fetchall()
-            return [dict(zip(columns, row)) for row in rows]
+            return [dict(zip(columns, row, strict=False)) for row in rows]
 
     def get_tables_metadata(self, table_names: list[str]) -> list[dict[str, Any]]:
         """Look up cache metadata by table name(s)."""
@@ -842,7 +836,7 @@ class CacheManager:
             ).fetchall()
             cols = ["resource_id", "dataset_id", "table_name", "downloaded_at",
                     "row_count", "expires_at"]
-            return [dict(zip(cols, row)) for row in rows]
+            return [dict(zip(cols, row, strict=False)) for row in rows]
 
     def get_resource_meta(self, resource_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -858,7 +852,7 @@ class CacheManager:
                 "resource_id", "dataset_id", "table_name", "downloaded_at",
                 "row_count", "size_bytes", "source_url", "expires_at", "type_warnings",
             ]
-            meta = dict(zip(cols, row))
+            meta = dict(zip(cols, row, strict=False))
             # Parse JSON type_warnings
             if meta["type_warnings"]:
                 meta["type_warnings"] = json.loads(meta["type_warnings"])

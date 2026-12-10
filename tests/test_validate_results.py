@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pandas as pd
 import pytest
 
-from ontario_data.cache import CacheManager, InvalidQueryError
+from ontario_data.cache import CacheManager
 from ontario_data.portals import PORTALS
 from ontario_data.validate_results import (
     ValidationResult,

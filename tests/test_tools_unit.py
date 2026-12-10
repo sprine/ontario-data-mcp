@@ -86,6 +86,7 @@ class TestQueryCached:
     async def test_query_cached_returns_structured_content(self, cache):
         """query_cached returns ToolResult with structured_content alongside text."""
         from fastmcp.tools.tool import ToolResult
+
         from ontario_data.tools.querying import query_cached
 
         df = pd.DataFrame([{"city": "Toronto", "pop": 2930000}])
@@ -386,7 +387,7 @@ class TestSpatialQueryValidation:
         from ontario_data.tools.geospatial import spatial_query
 
         ctx = make_mock_context(populated_cache)
-        with pytest.raises(ValueError, match="Latitude .* out of range"):
+        with pytest.raises(ValueError, match=r"Latitude .* out of range"):
             await spatial_query(
                 resource_id="test-r1",
                 operation="contains_point",
@@ -400,7 +401,7 @@ class TestSpatialQueryValidation:
         from ontario_data.tools.geospatial import spatial_query
 
         ctx = make_mock_context(populated_cache)
-        with pytest.raises(ValueError, match="Longitude .* out of range"):
+        with pytest.raises(ValueError, match=r"Longitude .* out of range"):
             await spatial_query(
                 resource_id="test-r1",
                 operation="contains_point",
@@ -448,7 +449,7 @@ class TestSpatialQueryValidation:
         from ontario_data.tools.geospatial import spatial_query
 
         ctx = make_mock_context(populated_cache)
-        with pytest.raises(ValueError, match="Invalid operation .* or missing parameters"):
+        with pytest.raises(ValueError, match=r"Invalid operation .* or missing parameters"):
             await spatial_query(resource_id="test-r1", ctx=ctx, **kwargs)
 
     @pytest.mark.asyncio

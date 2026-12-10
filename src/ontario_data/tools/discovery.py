@@ -111,7 +111,7 @@ async def search_datasets(
         datasets = []
         for ds in result["results"]:
             resources = ds.get("resources", [])
-            formats = sorted(set(r.get("format", "").upper() for r in resources if r.get("format")))
+            formats = sorted({r.get("format", "").upper() for r in resources if r.get("format")})
             datasets.append({
                 "id": f"{portal_key}:{ds['id']}",
                 "name": ds.get("name"),
@@ -236,7 +236,7 @@ async def find_related_datasets(
         dataset_id: Prefixed dataset ID (e.g. "toronto:ttc-ridership") or bare ID
         limit: Max related datasets to return
     """
-    portal, bare_id, source = await resolve_dataset(ctx, dataset_id)
+    portal, _bare_id, source = await resolve_dataset(ctx, dataset_id)
     ckan, _ = get_deps(ctx, portal)
     tags = [t["name"] for t in source.get("tags", [])]
     org = source.get("organization", {}).get("name", "")

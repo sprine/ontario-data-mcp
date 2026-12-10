@@ -60,5 +60,32 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24.0",
     "pytest-httpx>=0.34.0",
-    "respx>=0.22.0"
+    "respx>=0.22.0",
+    "ruff>=0.9.0"
 ]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["site"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F",  # pycodestyle, pyflakes
+    "I",            # import order
+    "B", "BLE",     # likely bugs, blind excepts
+    "UP",           # idioms for the minimum Python version
+    "SIM", "PIE", "C4", "FURB", "ISC",
+    "ASYNC",        # blocking calls in async functions
+    "DTZ",          # naive datetimes
+    "PYI", "RUF",
+    "S110",         # silent try/except/pass
+]
+
+# The en dash is used on purpose in user-facing text ("2019–2023").
+allowed-confusables = ["–"]
+
+[tool.ruff.lint.per-file-ignores]
+# server.py imports the tool, prompt and resource modules after `mcp` is
+# created, because importing them is what registers them on it.
+"src/ontario_data/server.py" = ["E402"]

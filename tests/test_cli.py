@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pandas as pd
 import pytest
@@ -56,7 +56,6 @@ class TestCmdRemovePrefixStripping:
 class TestCmdRefreshPortalInference:
     def test_infers_toronto_portal(self, cache_with_resources):
         """Verify cmd_refresh correctly infers toronto from table name."""
-        from ontario_data.cli import cmd_refresh
         from ontario_data.utils import infer_portal_from_table
 
         meta = cache_with_resources.get_resource_meta("abc123")
@@ -75,6 +74,5 @@ class TestCmdRefreshPortalInference:
         from ontario_data.cli import cmd_refresh
 
         args = argparse.Namespace(resource_id="nonexistent")
-        with patch("ontario_data.cli._make_cache", return_value=cache_with_resources):
-            with pytest.raises(SystemExit):
-                cmd_refresh(args)
+        with patch("ontario_data.cli._make_cache", return_value=cache_with_resources), pytest.raises(SystemExit):
+            cmd_refresh(args)

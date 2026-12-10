@@ -35,7 +35,7 @@ def _site_stats(html: str) -> dict[str, int]:
     """Extract {label: count} from the stats ribbon data-target attributes."""
     targets = re.findall(r'data-target="(\d+)"', html)
     labels = re.findall(r'class="stat-label">(.*?)<', html)
-    return dict(zip(labels, map(int, targets)))
+    return dict(zip(labels, map(int, targets), strict=False))
 
 
 _CARD_RE = re.compile(
@@ -70,7 +70,7 @@ def _readme_tool_names(text: str) -> set[str]:
     return set(re.findall(r"\|\s*`(\w+)`\s*\|", tools_section.group()))
 
 
-_CATEGORY_RE = re.compile(r"<summary><b>[\w\s&]+</b>\s*\((\d+)\s+tools?\)", re.I)
+_CATEGORY_RE = re.compile(r"<summary><b>[\w\s&]+</b>\s*\((\d+)\s+tools?\)", re.IGNORECASE)
 
 
 def _readme_category_total(text: str) -> int | None:
@@ -234,8 +234,7 @@ async def test_licence_attribution(portal_key):
 @pytest.mark.asyncio
 async def test_no_stale_version_disclaimer():
     """README doesn't say 'until vX.Y' for a version already reached."""
-    with open(ROOT / "pyproject.toml", "rb") as f:
-        current = tomllib.load(f)["project"]["version"]
+    current = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     major, minor, *_ = (int(x) for x in current.split("."))
     for m in re.finditer(r"(?:until|before)\s+v(\d+)\.(\d+)", _README):
         threshold = (int(m.group(1)), int(m.group(2)))
@@ -283,3 +282,15 @@ def test_ci_runs_ruff_and_pytest():
     )
     assert "ruff check" in commands
     assert "pytest" in commands
+
+
+def test_ruff_is_clean():
+    """T4: the tree stays lint-clean under the configuration in pyproject.toml."""
+    pytest.importorskip("ruff")
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "ruff", "check", "--no-cache", str(ROOT)],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout[-3000:]

@@ -1,11 +1,9 @@
 """Tests for tool behavior with ArcGIS Hub portals."""
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
-
-from ontario_data.portals import PORTALS
 
 
 class TestSqlQueryArcGIS:
