@@ -144,13 +144,14 @@ _TZ_PROBE = """
 import json, sys
 from datetime import datetime, timedelta, timezone
 
+import pandas
 
 from ontario_data.cache import CacheManager
 from ontario_data.staleness import get_staleness_info
 
 cache = CacheManager(db_path=sys.argv[1])
 cache.initialize()
-cache.store_resource("r1", "ds1", "t_tz", pd.DataFrame({"x": [1]}), "http://example.com")
+cache.store_resource("r1", "ds1", "t_tz", pandas.DataFrame({"x": [1]}), "http://example.com")
 out = {"fresh": get_staleness_info(cache, "r1")}
 
 cache.update_expires_at("r1", datetime.now(timezone.utc) + timedelta(hours=2))
