@@ -170,7 +170,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
   - Remove the stale "semicolons break query_cached" guidance.
   - `try/finally` around client cleanup in the server lifespan.
   - `cache_manage(action="remove")` reports when the resource was not cached.
-- [ ] **D1 — CHANGELOG.** Add an "Unreleased" section summarising the above.
+- [x] done — **D1 — CHANGELOG.** Add an "Unreleased" section summarising the above.
   No version bump.
 
 ## Deferred — needs an owner decision

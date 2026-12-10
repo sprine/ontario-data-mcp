@@ -2,6 +2,123 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+Code-review fixes. Tool names and parameters are unchanged; a few responses
+carry new fields or wording, listed under "Changed".
+
+### Upgrade notes
+- **Timestamps:** cache timestamps are now always written as UTC. Rows cached
+  earlier on a machine whose time zone is not UTC keep their shifted
+  timestamps (off by the UTC offset) until the resource is refreshed with
+  `refresh_cache`.
+- **Geospatial tables:** `geo_` tables loaded before this release keep the
+  coordinates of their source CRS; reload them (`load_geodata` with
+  `force_refresh=True`, or `refresh_cache`) to get longitude/latitude.
+- **Numeric columns:** tables cached earlier keep the column types they were
+  given then, including values lost to the old auto-cast; refresh to re-apply
+  the stricter rules.
+
+### Security
+- `query_cached` SQL validation rewritten on DuckDB's own tokenizer and
+  statement parser: exactly one read-only statement is allowed. Closes
+  multi-statement injection through comment markers inside strings,
+  `EXPLAIN ANALYZE` of writes, and `WITH … INSERT/UPDATE/DELETE`. Validation
+  only ever raises `InvalidQueryError` and never touches the filesystem
+- `ontario://schema/{table_name}` accepts only tables the cache recorded and
+  quotes the name; identifiers are quoted through one shared helper everywhere
+- `load_geodata` refuses zip archives that would extract to more than 4× the
+  download cap or hold more than 1,000 members
+- Downloads are limited to `http` and `https` URLs
+- The row count for truncated `query_cached` results runs in the sandboxed
+  connection with the query timeout (it ran unsandboxed and untimed)
+
+### Fixed
+- `check_freshness` no longer crashes on timestamps without a UTC offset, and
+  matches update frequencies regardless of case and whitespace
+- `search_datasets` with an empty query returns a message instead of crashing
+- `get_resource_schema` returns structured output for ArcGIS resources, also
+  for un-prefixed IDs, instead of failing output validation
+- Auto-cast of text columns to DOUBLE no longer destroys data: a column is
+  cast only when every value converts, and never when values have leading
+  zeros, more than 15 integer digits, or a form like `0,123`. Markers such as
+  `<5`, `n/a`, `*` keep the column as text
+- Integer and quote-containing column names no longer break downloads,
+  `profile_data` or the numeric detection
+- A table left behind without a metadata row no longer blocks re-download; a
+  table owned by another resource is never overwritten
+- `validate_result` tolerance follows the precision of the claimed number, so
+  "45.2%" no longer matches `0.1`
+- `query_cached` shows its Source/staleness line again (it was dropped by a
+  swallowed naive/aware datetime error); cache timestamps are written as
+  naive UTC
+- `.xls` resources can be read (`xlrd` added)
+- Python 3.10 works again (`PortalType` no longer needs `StrEnum`)
+- ArcGIS Hub search pagination no longer repeats the last item of the
+  previous page
+- Datastore downloads that hit the 500,000-row cap are flagged as truncated
+  instead of only logged; a response without `total` is paged to the end
+- `refresh_cache` (tool and CLI) rebuilds `geo_` tables with the geospatial
+  loader instead of failing or replacing them with a tabular download
+- `load_geodata` reprojects to EPSG:4326 so `spatial_query` distances and
+  bounding boxes are correct; it warns when the source declares no CRS
+- Transient portal errors are recognised from the exception type and HTTP
+  status, not by searching the message for "500", "429" or "connect"
+- A portal that fails without an error message (for example a read timeout)
+  is reported as skipped instead of being treated as a success, which crashed
+  `search_datasets`
+- CKAN filter values containing spaces or Solr syntax are quoted
+- CKAN 4xx responses keep the portal's own error message (`CKANError`, with
+  the HTTP status)
+- `spatial_query` validates coordinates, bounding box and operation before
+  checking for the spatial extension
+- Concurrent cache use within the process is serialized, so the query
+  sandbox's instance-wide settings cannot leak into another connection
+- `validate_result` no longer reports "data is stable". It reports each
+  table's download time and age; a claim that matches stale or untracked data
+  is UNVERIFIABLE rather than PASS
+- The CKAN rate limiter spaces out concurrent calls instead of releasing them
+  in one burst
+- `get_dataset_info` always stores the metadata it fetched; the
+  `ontario://dataset/{id}` resource re-fetches copies older than 24 hours
+- `list_organizations`, `list_topics` and `list_geo_datasets` name the
+  portals they had to skip
+- `cache list --json` prints `[]` for an empty cache
+- Query warnings, provenance and validation also recognise `JOIN`ed tables
+  and unquoted `ds_`/`geo_` names, and ignore CTE names
+- Server shutdown closes portal and HTTP clients even after an error
+- `cache_manage(action="remove")` reports `not_cached` when there was nothing
+  to remove
+
+### Changed
+- `search_datasets` with `organization`, `resource_format` or
+  `update_frequency` skips ArcGIS Hub portals (they cannot filter) and says
+  so; `list_geo_datasets` searches CKAN portals only and says so
+- `download_resource` adds `type_conversions` (which columns were cast or
+  kept as text, and why) and, for truncated downloads, a leading warning and
+  status `downloaded_truncated`; `refresh_cache` rows use the same columns
+  for successes and errors
+- `load_geodata` adds `original_crs`
+- Truncated `query_cached` results say "of at least N rows" when the exact
+  total could not be counted in time
+- DuckDB queries, file parsing and `validate_result` run in worker threads,
+  so a slow query no longer blocks other requests
+- ArcGIS Hub search and metadata calls retry 429/5xx and network errors like
+  the download call, and honour `ONTARIO_DATA_TIMEOUT`
+- DuckDB extensions are loaded before any install attempt, so start-up no
+  longer waits on a download when offline
+- Removed the advice to avoid `=` on values containing semicolons; it has not
+  applied since the validator became token-based
+
+### Added
+- CI: ruff and pytest on Python 3.10–3.13 for every push and pull request
+- ruff configuration and dev dependency; the tree is lint-clean
+- Python 3.13 classifier
+
+### Tests
+- Offline suite grew from 271 to 683 tests and runs in under 30 seconds
+  (previously over two minutes, with three failures when offline)
+
 ## [0.2.2] - 2026-03-19
 
 ### Added
