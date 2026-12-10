@@ -199,11 +199,6 @@ def _validate_sql(sql: str) -> None:
             )
 
 
-def _examples(rows: list[tuple]) -> str:
-    """Format a few sample values for a type-decision reason."""
-    return ", ".join(repr(str(r[0])[:30]) for r in rows) or "?"
-
-
 class CacheManager:
     """DuckDB-backed cache and analytics engine for Ontario open data.
 
@@ -337,9 +332,19 @@ class CacheManager:
 
     # Patterns (DuckDB/RE2 syntax) for values that may be cast to DOUBLE.
     _PLAIN_NUMBER_RE = r"-?\d+\.?\d*([eE][+-]?\d+)?"
-    _COMMA_NUMBER_RE = r"-?\d{1,3}(,\d{3})+(\.\d+)?"
-    # "00123", "-007": an identifier or code, not a quantity. "0.5" is fine.
-    _LEADING_ZERO_RE = r"^-?0\d"
+    # Thousands separators: the first group is 1-3 digits and does not start
+    # with 0 ("1,234", not "0,123" — that is no thousands format and may well
+    # be a decimal comma).
+    _COMMA_NUMBER_RE = r"-?[1-9]\d{0,2}(,\d{3})+(\.\d+)?"
+    _ZERO_COMMA_RE = r"-?0\d{0,2}(,\d{3})+(\.\d+)?"
+    # "00123", "-007", "0,123": an identifier, code or ambiguous format, not a
+    # plain quantity. "0.5" is fine.
+    _LEADING_ZERO_RE = r"^-?0[\d,]"
+    # A DOUBLE holds 15 significant decimal digits exactly. An integer part
+    # longer than that (a 20-digit ID) would lose its low digits. Long
+    # *fractions* are left alone: they are float noise, not identity.
+    _MAX_INTEGER_DIGITS = 15
+    _LONG_INTEGER_RE = r"^-?0*(\d,?){" + str(_MAX_INTEGER_DIGITS + 1) + ",}"
     # A column this numeric that still cannot be cast is worth telling the
     # user about; below it, it is simply a text column.
     _MOSTLY_NUMERIC = 0.8
@@ -351,10 +356,12 @@ class CacheManager:
 
         A column is cast only when *every* non-null, non-blank value in the
         whole column is a number (plain, scientific or with thousands
-        separators) that DuckDB can cast, and none has a significant leading
-        zero. One "<5", "n/a" or "*" keeps the column as text: casting would
-        turn those markers into NULL, and "00123" into 123.0. (An earlier
-        version sampled 100 values and cast at 80% numeric.)
+        separators) that survives the trip to DOUBLE: DuckDB can cast it to a
+        finite value, it has no significant leading zero, and its integer
+        part has at most 15 digits. One "<5", "n/a" or "*" keeps the column
+        as text: casting would turn those markers into NULL, "00123" into
+        123.0 and a 20-digit ID into a rounded float. (An earlier version
+        sampled 100 values and cast at 80% numeric.)
 
         Returns one dict per column that was looked at seriously:
         ``{"column", "action": "cast_to_double" | "kept_as_text", "reason"}``
@@ -370,23 +377,35 @@ class CacheManager:
                 continue
             ident = quote_identifier(col_name)
             values = f"(SELECT trim({ident}) AS v FROM {table} WHERE {ident} IS NOT NULL)"
-            nonblank, plain, comma, leading_zero, uncastable = conn.execute(
+            as_double = "TRY_CAST(replace(v, ',', '') AS DOUBLE)"
+            nonblank, plain, comma, zero_comma, leading_zero, too_long, uncastable = conn.execute(
                 f"""SELECT
                         count(*) FILTER (WHERE v <> ''),
                         count(*) FILTER (WHERE regexp_full_match(v, ?)),
                         count(*) FILTER (WHERE regexp_full_match(v, ?)),
+                        count(*) FILTER (WHERE regexp_full_match(v, ?)),
+                        count(*) FILTER (WHERE regexp_matches(v, ?)),
                         count(*) FILTER (WHERE regexp_matches(v, ?)),
                         count(*) FILTER (WHERE v <> ''
-                            AND TRY_CAST(replace(v, ',', '') AS DOUBLE) IS NULL)
+                            AND ({as_double} IS NULL OR isinf({as_double})))
                     FROM {values}""",
-                [cls._PLAIN_NUMBER_RE, cls._COMMA_NUMBER_RE, cls._LEADING_ZERO_RE],
+                [
+                    cls._PLAIN_NUMBER_RE, cls._COMMA_NUMBER_RE, cls._ZERO_COMMA_RE,
+                    cls._LEADING_ZERO_RE, cls._LONG_INTEGER_RE,
+                ],
             ).fetchone()
             if not nonblank:
                 continue
             numeric = plain + comma
-            all_numeric = numeric == nonblank and uncastable == 0
+            looks_numeric = numeric + zero_comma
 
-            if all_numeric and leading_zero == 0:
+            def examples(where: str, params: list, values: str = values) -> str:
+                rows = conn.execute(
+                    f"SELECT DISTINCT v FROM {values} WHERE v <> '' AND {where} LIMIT 3", params
+                ).fetchall()
+                return ", ".join(repr(str(r[0])[:30]) for r in rows) or "?"
+
+            if looks_numeric == nonblank and not (leading_zero or too_long or uncastable):
                 reason = f"all {nonblank:,} non-blank values are numeric"
                 if comma:
                     reason += " (thousands separators removed)"
@@ -398,27 +417,36 @@ class CacheManager:
                 })
                 continue
 
-            if all_numeric:
-                # Numeric-looking, but with leading zeros.
-                examples = conn.execute(
-                    f"SELECT DISTINCT v FROM {values} WHERE regexp_matches(v, ?) LIMIT 3",
-                    [cls._LEADING_ZERO_RE],
-                ).fetchall()
+            if looks_numeric == nonblank and leading_zero:
                 reason = (
-                    f"{leading_zero:,} of {nonblank:,} values have leading zeros "
-                    f"(e.g. {_examples(examples)}); kept as text to preserve them"
+                    f"{leading_zero:,} of {nonblank:,} values start with a zero "
+                    f"(e.g. {examples('regexp_matches(v, ?)', [cls._LEADING_ZERO_RE])}): "
+                    f"codes with leading zeros, or a decimal comma; kept as text to preserve them"
                 )
-            elif numeric / nonblank > cls._MOSTLY_NUMERIC:
-                examples = conn.execute(
-                    f"""SELECT DISTINCT v FROM {values}
-                        WHERE v <> '' AND NOT regexp_full_match(v, ?)
-                          AND NOT regexp_full_match(v, ?) LIMIT 3""",
-                    [cls._PLAIN_NUMBER_RE, cls._COMMA_NUMBER_RE],
-                ).fetchall()
-                bad = nonblank - numeric
+            elif looks_numeric == nonblank and too_long:
+                reason = (
+                    f"{too_long:,} of {nonblank:,} values have more than "
+                    f"{cls._MAX_INTEGER_DIGITS} digits "
+                    f"(e.g. {examples('regexp_matches(v, ?)', [cls._LONG_INTEGER_RE])}); "
+                    f"a DOUBLE cannot hold them exactly, kept as text. "
+                    f"Cast to HUGEINT or DECIMAL in queries if needed"
+                )
+            elif looks_numeric == nonblank:
+                reason = (
+                    f"{uncastable:,} of {nonblank:,} values are outside the DOUBLE range "
+                    f"(e.g. {examples(f'({as_double} IS NULL OR isinf({as_double}))', [])}); "
+                    f"kept as text"
+                )
+            elif looks_numeric / nonblank > cls._MOSTLY_NUMERIC:
+                bad = nonblank - looks_numeric
+                not_numeric = " AND ".join(["NOT regexp_full_match(v, ?)"] * 3)
+                sample = examples(
+                    not_numeric,
+                    [cls._PLAIN_NUMBER_RE, cls._COMMA_NUMBER_RE, cls._ZERO_COMMA_RE],
+                )
                 reason = (
                     f"{bad:,} of {nonblank:,} values are not numeric "
-                    f"(e.g. {_examples(examples)}); kept as text so they are not lost. "
+                    f"(e.g. {sample}); kept as text so they are not lost. "
                     f"Use TRY_CAST(col AS DOUBLE) in queries"
                 )
             else:

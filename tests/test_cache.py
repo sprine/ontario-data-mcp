@@ -169,6 +169,50 @@ class TestLosslessAutoCast:
         assert note["action"] == "kept_as_text"
         assert "leading zeros" in note["reason"]
 
+    def test_long_ids_are_not_rounded(self, cache):
+        """Validator finding: 20-digit IDs were cast to DOUBLE and lost their low digits."""
+        ids = [str(12345678901234567000 + i) for i in range(5000)]
+        notes = cache.store_resource("r_id", "ds1", "t_id", pd.DataFrame({"id": ids}), "http://example.com")
+
+        assert "VARCHAR" in _col_types(cache, "t_id")["id"]
+        assert cache.execute_sql("SELECT count(DISTINCT id) FROM t_id")[0][0] == 5000
+        assert cache.execute_sql("SELECT id FROM t_id WHERE id = '12345678901234567890'") == [("12345678901234567890",)]
+        assert notes[0]["action"] == "kept_as_text"
+        assert "more than 15 digits" in notes[0]["reason"]
+
+    @pytest.mark.parametrize("values, cast", [
+        (["123456789012345", "1"], True),            # 15 digits: exact in a DOUBLE
+        (["1234567890123456", "1"], False),          # 16 digits
+        (["9007199254740993", "2"], False),          # 2**53 + 1
+        (["-12345678901234567890"], False),
+        (["1,234,567,890,123,456,789"], False),      # long even with separators
+        (["1234567890123456.5"], False),
+        (["0.30000000000000004", "1.1"], True),      # long fraction is float noise
+        (["1e400", "1"], False),                     # would become infinity
+    ])
+    def test_digit_limit(self, cache, values, cast):
+        cache.store_resource("r_dl", "ds1", "t_dl", pd.DataFrame({"v": values}), "http://example.com")
+        assert (_col_types(cache, "t_dl")["v"] == "DOUBLE") is cast
+        if not cast:
+            assert sorted(r[0] for r in cache.execute_sql("SELECT v FROM t_dl")) == sorted(values)
+
+    def test_zero_leading_comma_group_is_not_a_thousands_number(self, cache):
+        """Validator finding: "0,123" matched the thousands pattern and became 123.0."""
+        values = ["0,123", "0,456", "1,234"] * 1000
+        notes = cache.store_resource("r_zc", "ds1", "t_zc", pd.DataFrame({"v": values}), "http://example.com")
+
+        assert "VARCHAR" in _col_types(cache, "t_zc")["v"]
+        assert cache.execute_sql("SELECT count(*) FROM t_zc WHERE v = '0,123'")[0][0] == 1000
+        assert notes[0]["action"] == "kept_as_text"
+        assert "start with a zero" in notes[0]["reason"]
+        assert "decimal comma" in notes[0]["reason"]
+
+    @pytest.mark.parametrize("values", [["0,123"], ["0,5", "1,5"], ["00,123"], ["1,23"], ["12,34,567"]])
+    def test_invalid_comma_formats_stay_text(self, cache, values):
+        cache.store_resource("r_ic", "ds1", "t_ic", pd.DataFrame({"v": values}), "http://example.com")
+        assert "VARCHAR" in _col_types(cache, "t_ic")["v"]
+        assert sorted(r[0] for r in cache.execute_sql("SELECT v FROM t_ic")) == sorted(values)
+
     def test_zero_point_values_are_not_leading_zeros(self, cache):
         df = pd.DataFrame({"rate": ["0.5", "0", "-0.25", "10.0"]})
         cache.store_resource("r_z", "ds1", "t_z", df, "http://example.com")
