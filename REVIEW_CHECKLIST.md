@@ -115,7 +115,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
   Fix: return a `truncated` flag; when `total` is missing keep paging until a
   short page; `download_resource`/`refresh_cache` state truncation prominently
   in their response.
-- [ ] **U4 — `refresh_cache` breaks `geo_` tables** (`tools/retrieval.py`).
+- [x] done — **U4 — `refresh_cache` breaks `geo_` tables** (`tools/retrieval.py`).
   Fix: factor the fetch+parse part of `load_geodata` into a reusable function
   and have `refresh_cache` (tool and CLI) route `geo_` tables through it.
 - [ ] **U5 — `load_geodata` never reprojects** (`tools/geospatial.py`).

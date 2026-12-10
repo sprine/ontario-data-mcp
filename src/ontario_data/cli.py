@@ -157,15 +157,12 @@ def cmd_refresh(args: argparse.Namespace) -> None:
         import httpx
 
         from ontario_data.staleness import compute_expires_at
-        from ontario_data.tools.retrieval import (
-            _download_arcgis_resource_data,
-            _download_resource_data,
-            truncation_warning,
-        )
+        from ontario_data.tools.retrieval import download_for_table, truncation_warning
 
         async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as http:
             print(f"Downloading {bare_id} from {portal}...")
-            if config.portal_type == PortalType.ARCGIS_HUB:
+            arcgis = config.portal_type == PortalType.ARCGIS_HUB
+            if arcgis:
                 from ontario_data.arcgis_client import ArcGISHubClient
 
                 client = ArcGISHubClient(
@@ -175,14 +172,15 @@ def cmd_refresh(args: argparse.Namespace) -> None:
                     org_title=config.name.replace(" Open Data", ""),
                     owner_filter=config.owner_filter,
                 )
-                df, resource, dataset = await _download_arcgis_resource_data(
-                    client, bare_id, http
-                )
             else:
                 from ontario_data.ckan_client import CKANClient
 
                 client = CKANClient(base_url=config.base_url, http_client=http)
-                df, resource, dataset = await _download_resource_data(client, bare_id, http)
+
+            # geo_ tables are rebuilt by the geospatial loader.
+            df, resource, dataset = await download_for_table(
+                client, bare_id, meta["table_name"], http, arcgis=arcgis,
+            )
 
             cache.store_resource(
                 resource_id=bare_id,

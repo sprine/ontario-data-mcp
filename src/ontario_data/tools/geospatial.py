@@ -109,6 +109,67 @@ def _extract_zip_safely(
         zf.extractall(root)
 
 
+def _parse_geo_bytes(content: bytes, fmt: str):
+    """Parse downloaded bytes of a geospatial resource into a GeoDataFrame."""
+    import geopandas as gpd
+
+    if fmt == "GEOJSON":
+        return gpd.read_file(io.BytesIO(content), driver="GeoJSON")
+    if fmt == "KML":
+        return gpd.read_file(io.BytesIO(content), driver="KML")
+    if fmt == "ZIP" or (fmt == "SHP" and content[:4] == b"PK\x03\x04"):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _extract_zip_safely(content, tmpdir)
+            return gpd.read_file(tmpdir)
+    raise ValueError(f"Unsupported geospatial format: {fmt}")
+
+
+def _geo_frame_to_table(gdf):
+    """Turn a GeoDataFrame into the plain DataFrame stored in DuckDB.
+
+    Geometry becomes WKT text (geometry_wkt) plus geometry_type and crs
+    columns. Summary facts for the tool response go in ``df.attrs["geo"]``.
+    """
+    import pandas as pd
+
+    crs = str(gdf.crs) if getattr(gdf, "crs", None) else None
+    df = gdf.copy()
+    bounds = None
+    if "geometry" in df.columns:
+        df["geometry_wkt"] = df["geometry"].apply(lambda g: g.wkt if g else None)
+        df["geometry_type"] = df["geometry"].apply(lambda g: g.geom_type if g else None)
+        if crs:
+            df["crs"] = crs
+        minx, miny, maxx, maxy = gdf.total_bounds
+        bounds = {"minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy}
+        df = df.drop(columns=["geometry"])
+    df = pd.DataFrame(df)
+    df.attrs["geo"] = {"bounds": bounds, "crs": crs}
+    return df
+
+
+async def download_geo_resource_data(ckan, resource_id: str, http_client):
+    """Fetch and parse a geospatial resource (SHP/ZIP, KML, GeoJSON).
+
+    The geospatial counterpart of retrieval._download_resource_data, with the
+    same ``(df, resource, dataset)`` result, so load_geodata and refresh_cache
+    (tool and CLI) build ``geo_`` tables the same way.
+    """
+    resource = await ckan.resource_show(resource_id)
+    dataset_id = resource.get("package_id", "")
+    dataset = await ckan.package_show(dataset_id) if dataset_id else {}
+    fmt = (resource.get("format") or "").upper()
+    url = resource.get("url", "")
+
+    if not url:
+        raise ValueError(f"Resource '{resource_id}' has no download URL")
+
+    content = await fetch_bounded(http_client, url)
+    gdf = _parse_geo_bytes(content, fmt)
+    return _geo_frame_to_table(gdf), resource, dataset
+
+
 @mcp.tool(annotations=READONLY)
 async def load_geodata(
     resource_id: str,
@@ -121,9 +182,6 @@ async def load_geodata(
         resource_id: Prefixed resource ID (e.g. "toronto:abc123") or bare ID
         force_refresh: Re-download even if cached
     """
-    import geopandas as gpd
-    import pandas as pd
-
     configs = get_lifespan_state(ctx)["portal_configs"]
     portal, bare_id = parse_portal_id(resource_id, set(configs.keys()))
 
@@ -143,57 +201,24 @@ async def load_geodata(
         portal, bare_id = await resolve_resource_portal(ctx, resource_id)
 
     ckan, _ = get_deps(ctx, portal)
-    resource = await ckan.resource_show(bare_id)
-    dataset_id = resource.get("package_id", "")
-    dataset = await ckan.package_show(dataset_id) if dataset_id else {}
-    fmt = (resource.get("format") or "").upper()
-    url = resource.get("url", "")
-
-    if not url:
-        raise ValueError(f"Resource '{bare_id}' has no download URL")
 
     await ctx.report_progress(0, 100, "Downloading geospatial data...")
 
     http_client = get_lifespan_state(ctx)["http_client"]
-    content = await fetch_bounded(http_client, url)
-
-    await ctx.report_progress(50, 100, "Parsing geospatial data...")
-
-    if fmt == "GEOJSON":
-        gdf = gpd.read_file(io.BytesIO(content), driver="GeoJSON")
-    elif fmt == "KML":
-        gdf = gpd.read_file(io.BytesIO(content), driver="KML")
-    elif fmt == "ZIP" or (fmt == "SHP" and content[:4] == b"PK\x03\x04"):
-        import tempfile
-        with tempfile.TemporaryDirectory() as tmpdir:
-            _extract_zip_safely(content, tmpdir)
-            gdf = gpd.read_file(tmpdir)
-    else:
-        raise ValueError(f"Unsupported geospatial format: {fmt}")
+    df, resource, dataset = await download_geo_resource_data(ckan, bare_id, http_client)
+    geo = df.attrs.get("geo", {})
 
     await ctx.report_progress(80, 100, "Storing in DuckDB...")
-
-    # Convert geometry to WKT for DuckDB storage
-    df = gdf.copy()
-    if "geometry" in df.columns:
-        df["geometry_wkt"] = df["geometry"].apply(lambda g: g.wkt if g else None)
-        df["geometry_type"] = df["geometry"].apply(lambda g: g.geom_type if g else None)
-        if hasattr(gdf, "crs") and gdf.crs:
-            df["crs"] = str(gdf.crs)
-        bounds = gdf.total_bounds  # [minx, miny, maxx, maxy]
-        df = df.drop(columns=["geometry"])
-    else:
-        bounds = None
 
     table_name = make_geo_table_name(dataset.get("name", ""), bare_id, portal=portal)
 
     await asyncio.to_thread(
         cache.store_resource,
         resource_id=bare_id,
-        dataset_id=dataset_id,
+        dataset_id=resource.get("package_id", ""),
         table_name=table_name,
-        df=pd.DataFrame(df),
-        source_url=url,
+        df=df,
+        source_url=resource.get("url", ""),
     )
 
     await ctx.report_progress(100, 100, "Done")
@@ -204,8 +229,8 @@ async def load_geodata(
         row_count=len(df),
         columns=list(df.columns),
         geometry_types=df["geometry_type"].unique().tolist() if "geometry_type" in df.columns else [],
-        bounds={"minx": bounds[0], "miny": bounds[1], "maxx": bounds[2], "maxy": bounds[3]} if bounds is not None else None,
-        crs=str(gdf.crs) if hasattr(gdf, "crs") and gdf.crs else None,
+        bounds=geo.get("bounds"),
+        crs=geo.get("crs"),
         hint=f"Query with: SELECT * FROM {quote_identifier(table_name)} LIMIT 10",
     )
 

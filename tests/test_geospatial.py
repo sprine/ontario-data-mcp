@@ -99,3 +99,133 @@ class TestZipExtraction:
         with fetch, pytest.raises(DownloadTooLargeError):
             await geospatial.load_geodata(resource_id="ontario:res-0001", ctx=ctx)
         assert not cache.is_cached("res-0001")
+
+
+def geojson_bytes(points: dict[str, tuple[float, float]], crs: str | None = None) -> bytes:
+    import json
+
+    doc = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": {"name": name},
+                "geometry": {"type": "Point", "coordinates": list(xy)},
+            }
+            for name, xy in points.items()
+        ],
+    }
+    if crs:
+        doc["crs"] = {"type": "name", "properties": {"name": crs}}
+    return json.dumps(doc).encode()
+
+
+TORONTO = (-79.3832, 43.6532)
+OTTAWA = (-75.6972, 45.4215)
+
+
+class TestLoadGeodata:
+    @pytest.mark.asyncio
+    async def test_loads_geojson(self, cache):
+        content = geojson_bytes({"Toronto": TORONTO, "Ottawa": OTTAWA})
+        ctx = make_ctx(cache, ckan_client_for("GeoJSON"))
+        with patch.object(geospatial, "fetch_bounded", AsyncMock(return_value=content)):
+            result = await geospatial.load_geodata(resource_id="ontario:res-0001", ctx=ctx)
+
+        assert "**status:** loaded" in result
+        assert "geo_ontario_parks_res-0001" in result
+        rows = cache.query('SELECT name, geometry_wkt, geometry_type FROM "geo_ontario_parks_res-0001" ORDER BY name')
+        assert [r["name"] for r in rows] == ["Ottawa", "Toronto"]
+        assert rows[1]["geometry_wkt"].startswith("POINT (-79.38")
+        assert rows[0]["geometry_type"] == "Point"
+
+    @pytest.mark.asyncio
+    async def test_unsupported_format(self, cache):
+        ctx = make_ctx(cache, ckan_client_for("PDF"))
+        fetch = patch.object(geospatial, "fetch_bounded", AsyncMock(return_value=b"%PDF"))
+        with fetch, pytest.raises(ValueError, match="Unsupported geospatial format: PDF"):
+            await geospatial.load_geodata(resource_id="ontario:res-0001", ctx=ctx)
+
+
+class TestRefreshGeoTables:
+    """U4: refresh_cache sent geo_ tables through the tabular downloader, which
+    cannot read SHP/KML and builds a different schema for GeoJSON."""
+
+    async def _load(self, cache, client, content):
+        ctx = make_ctx(cache, client)
+        with patch.object(geospatial, "fetch_bounded", AsyncMock(return_value=content)):
+            await geospatial.load_geodata(resource_id="ontario:res-0001", ctx=ctx)
+        return ctx
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fmt", ["GeoJSON", "KML", "SHP"])
+    async def test_refresh_cache_tool_rebuilds_geo_table(self, cache, fmt):
+        from ontario_data.tools.retrieval import refresh_cache
+
+        client = ckan_client_for("GeoJSON")
+        ctx = await self._load(cache, client, geojson_bytes({"Toronto": TORONTO}))
+        table = cache.get_table_name("res-0001")
+        columns_before = [c[0] for c in cache.execute_sql(f'DESCRIBE "{table}"')]
+
+        # The portal now serves two features. The bytes stay GeoJSON; for the
+        # KML/SHP cases only the parser is stubbed, which is enough to show
+        # the geospatial loader (not the tabular one) handles the refresh.
+        new_content = geojson_bytes({"Toronto": TORONTO, "Ottawa": OTTAWA})
+        client.resource_show.return_value = {**client.resource_show.return_value, "format": fmt}
+        real_parse = geospatial._parse_geo_bytes
+        parse = patch.object(geospatial, "_parse_geo_bytes", lambda content, _fmt: real_parse(content, "GEOJSON"))
+        fetch = patch.object(geospatial, "fetch_bounded", AsyncMock(return_value=new_content))
+        with parse, fetch:
+            result = await refresh_cache(resource_id="res-0001", ctx=ctx)
+
+        assert "| res-0001 | refreshed | 2 |" in result
+        assert [c[0] for c in cache.execute_sql(f'DESCRIBE "{table}"')] == columns_before
+        rows = cache.query(f'SELECT name, geometry_type FROM "{table}" ORDER BY name')
+        assert rows == [
+            {"name": "Ottawa", "geometry_type": "Point"},
+            {"name": "Toronto", "geometry_type": "Point"},
+        ]
+
+    def test_cli_refresh_rebuilds_geo_table(self, cache, capsys):
+        import argparse
+        import asyncio
+
+        import httpx
+        import respx
+
+        from ontario_data.cli import cmd_refresh
+
+        asyncio.run(self._load(cache, ckan_client_for("GeoJSON"), geojson_bytes({"Toronto": TORONTO})))
+        table = cache.get_table_name("res-0001")
+        api = "https://data.ontario.ca/api/3/action"
+        new_content = geojson_bytes({"Toronto": TORONTO, "Ottawa": OTTAWA})
+
+        with respx.mock, patch("ontario_data.cli._make_cache", return_value=cache):
+            respx.get(f"{api}/resource_show").mock(return_value=httpx.Response(200, json={
+                "success": True,
+                "result": {"id": "res-0001", "package_id": "pkg-1", "format": "GEOJSON",
+                           "url": "https://files.example.com/parks.geojson"},
+            }))
+            respx.get(f"{api}/package_show").mock(return_value=httpx.Response(200, json={
+                "success": True, "result": {"id": "pkg-1", "name": "parks", "update_frequency": "yearly"},
+            }))
+            respx.get("https://files.example.com/parks.geojson").mock(
+                return_value=httpx.Response(200, content=new_content)
+            )
+            cmd_refresh(argparse.Namespace(resource_id="res-0001"))
+
+        assert "Refreshed res-0001: 2 rows" in capsys.readouterr().out
+        rows = cache.query(f'SELECT name, geometry_type FROM "{table}" ORDER BY name')
+        assert [r["name"] for r in rows] == ["Ottawa", "Toronto"]
+        assert rows[0]["geometry_type"] == "Point"
+
+    @pytest.mark.asyncio
+    async def test_tabular_tables_still_use_the_tabular_downloader(self, cache):
+        from ontario_data.tools import retrieval
+
+        client = AsyncMock()
+        tabular = AsyncMock(return_value=("df", {}, {}))
+        with patch.object(retrieval, "_download_resource_data", tabular):
+            out = await retrieval.download_for_table(client, "r1", "ds_ontario_x_r1", MagicMock(), arcgis=False)
+        assert out == ("df", {}, {})
+        tabular.assert_awaited_once()

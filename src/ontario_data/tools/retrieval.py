@@ -29,6 +29,8 @@ Why separate cache tools instead of one "cache" tool with a mode parameter?
   so MCP clients that auto-approve read-only tools don't accidentally clear data.
 - ``refresh_cache`` — DESTRUCTIVE. Re-download operation that overwrites cached
   data. Separate from cache_manage to make intent explicit (refresh ≠ delete).
+  Tables loaded by load_geodata (``geo_`` prefix) are refreshed through the
+  geospatial loader, see download_for_table.
 """
 from __future__ import annotations
 
@@ -170,6 +172,31 @@ def _type_conversion_fields(type_notes: list[dict] | None) -> dict[str, Any]:
     if not type_notes:
         return {}
     return {"type_conversions": type_notes}
+
+
+async def download_for_table(
+    client,
+    resource_id: str,
+    table_name: str,
+    http_client: httpx.AsyncClient,
+    *,
+    arcgis: bool,
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
+    """Re-fetch the data behind an existing cache table, the way it was
+    first loaded.
+
+    ``geo_`` tables come from load_geodata and must be rebuilt by the
+    geospatial loader (WKT, geometry_type and crs columns; SHP/KML support);
+    the tabular downloader cannot read those formats. Used by refresh_cache
+    and the ``cache refresh`` CLI command.
+    """
+    if table_name.startswith("geo_"):
+        from ontario_data.tools.geospatial import download_geo_resource_data
+
+        return await download_geo_resource_data(client, resource_id, http_client)
+    if arcgis:
+        return await _download_arcgis_resource_data(client, resource_id, http_client)
+    return await _download_resource_data(client, resource_id, http_client)
 
 
 @mcp.tool(annotations=READONLY)
@@ -354,10 +381,10 @@ async def refresh_cache(
             portal = infer_portal_from_table(item["table_name"])
 
             ckan, _ = get_deps(ctx, portal)
-            if is_arcgis_portal(ctx, portal):
-                df, resource, dataset = await _download_arcgis_resource_data(ckan, item["resource_id"], http_client)
-            else:
-                df, resource, dataset = await _download_resource_data(ckan, item["resource_id"], http_client)
+            df, _, dataset = await download_for_table(
+                ckan, item["resource_id"], item["table_name"], http_client,
+                arcgis=is_arcgis_portal(ctx, portal),
+            )
             await asyncio.to_thread(
                 cache.store_resource,
                 resource_id=item["resource_id"],
