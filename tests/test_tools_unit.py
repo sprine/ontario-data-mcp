@@ -174,6 +174,20 @@ class TestProfileData:
         with pytest.raises(ResourceNotCachedError):
             await profile_data(resource_id="nonexistent", ctx=ctx)
 
+    @pytest.mark.asyncio
+    async def test_profile_with_quotes_and_integer_column_names(self, cache):
+        """B5: a double quote in a column name broke the duplicate-row query."""
+        from ontario_data.tools.quality import profile_data
+
+        df = pd.DataFrame({'size "large"': ["x", "x", "y"], 2020: [1, 1, 2]})
+        cache.store_resource("test-quote", "test-ds", "ds_quote_test", df, "http://example.com")
+        ctx = make_mock_context(cache)
+        result = await profile_data(resource_id="test-quote", ctx=ctx)
+        assert "**row_count:** 3" in result
+        assert "**duplicate_rows:** 2" in result
+        assert 'size "large"' in result
+        assert "2020" in result
+
 
 class TestProfileDataQuality:
     """Tests for merged profile_data (formerly check_data_quality + profile_data)."""
@@ -353,6 +367,15 @@ class TestQueryCachedHeuristicWarnings:
         )
         text = result.content[0].text
         assert "Only 2 groups from" in text
+
+    @pytest.mark.asyncio
+    async def test_count_star_suggestion_quotes_the_column(self, cache):
+        from ontario_data.tools.querying import query_cached
+
+        df = pd.DataFrame({"region": ["A", "B"], 'count "est"': [10, 20]})
+        cache.store_resource("test-cq", "test-ds", "ds_count_quote", df, "http://example.com")
+        result = await query_cached(sql='SELECT COUNT(*) FROM "ds_count_quote"', ctx=make_mock_context(cache))
+        assert 'SUM("count ""est""")' in result.content[0].text
 
 
 class TestSpatialQueryValidation:

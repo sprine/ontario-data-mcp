@@ -43,7 +43,7 @@ from fastmcp.tools.tool import ToolResult
 
 logger = logging.getLogger("ontario_data.querying")
 
-from ontario_data.cache import InvalidQueryError, strip_trailing_semicolons
+from ontario_data.cache import InvalidQueryError, quote_identifier, strip_trailing_semicolons
 from ontario_data.formatting import format_records
 from ontario_data.server import READONLY, mcp
 from ontario_data.utils import (
@@ -117,13 +117,13 @@ def _generate_query_warnings(
     if _COUNT_STAR_RE.search(sql) and table_matches:
         table = table_matches[0]
         try:
-            columns = cache.execute_sql(f'DESCRIBE "{table}"')
+            columns = cache.execute_sql(f"DESCRIBE {quote_identifier(table)}")
             col_names = [c[0] for c in columns]
             quantity_cols = [c for c in col_names if _QUANTITY_PATTERNS.search(c)]
             if quantity_cols:
                 warnings.append(
                     f"This table has columns that may contain per-row counts: "
-                    f"{quantity_cols}. Consider SUM(\"{quantity_cols[0]}\") instead of COUNT(*)."
+                    f"{quantity_cols}. Consider SUM({quote_identifier(quantity_cols[0])}) instead of COUNT(*)."
                 )
         except Exception:
             logger.debug("Failed to check quantity columns for table %s", table, exc_info=True)
@@ -132,7 +132,7 @@ def _generate_query_warnings(
     if not results and table_matches:
         table = table_matches[0]
         try:
-            total = cache.execute_sql(f'SELECT COUNT(*) FROM "{table}"')[0][0]
+            total = cache.execute_sql(f"SELECT COUNT(*) FROM {quote_identifier(table)}")[0][0]
             if total > 0:
                 warnings.append(
                     f"0 rows returned but table has {total:,} rows. "
@@ -145,7 +145,7 @@ def _generate_query_warnings(
     if 1 <= len(results) <= 3 and _GROUP_BY_RE.search(sql) and table_matches:
         table = table_matches[0]
         try:
-            total = cache.execute_sql(f'SELECT COUNT(*) FROM "{table}"')[0][0]
+            total = cache.execute_sql(f"SELECT COUNT(*) FROM {quote_identifier(table)}")[0][0]
             if total > 1000:
                 warnings.append(
                     f"Only {len(results)} groups from {total:,} rows. "

@@ -447,8 +447,10 @@ class CacheManager:
                 f"Cannot cache resource '{resource_id}': DataFrame has no columns"
             )
 
-        # Normalize column names without mutating the caller's DataFrame
-        df = df.rename(columns=str.strip)
+        # Normalize column names without mutating the caller's DataFrame.
+        # Headers are not always strings (a spreadsheet column titled 2020
+        # arrives as an int), so stringify before stripping.
+        df = df.rename(columns=lambda c: str(c).strip())
 
         def _do(conn):
             conn.execute("BEGIN")
@@ -459,13 +461,13 @@ class CacheManager:
                     [resource_id],
                 ).fetchone()
                 if old:
-                    conn.execute(f'DROP TABLE IF EXISTS "{old[0]}"')
+                    conn.execute(f"DROP TABLE IF EXISTS {quote_identifier(old[0])}")
                     conn.execute(
                         "DELETE FROM _cache_metadata WHERE resource_id = ?", [resource_id]
                     )
 
                 # Create table from DataFrame
-                conn.execute(f'CREATE TABLE "{table_name}" AS SELECT * FROM df')
+                conn.execute(f"CREATE TABLE {quote_identifier(table_name)} AS SELECT * FROM df")
 
                 # Cast text columns that are numeric through and through.
                 type_notes: list[dict[str, str]] = []
@@ -572,7 +574,7 @@ class CacheManager:
                     [resource_id],
                 ).fetchone()
                 if result:
-                    conn.execute(f'DROP TABLE IF EXISTS "{result[0]}"')
+                    conn.execute(f"DROP TABLE IF EXISTS {quote_identifier(result[0])}")
                 conn.execute(
                     "DELETE FROM _cache_metadata WHERE resource_id = ?", [resource_id]
                 )
@@ -591,7 +593,7 @@ class CacheManager:
                     "SELECT table_name FROM _cache_metadata"
                 ).fetchall()
                 for row in rows:
-                    conn.execute(f'DROP TABLE IF EXISTS "{row[0]}"')
+                    conn.execute(f"DROP TABLE IF EXISTS {quote_identifier(row[0])}")
                 conn.execute("DELETE FROM _cache_metadata")
                 conn.execute("COMMIT")
             except Exception:

@@ -67,7 +67,7 @@ Ground rules for every item:
   significant leading zero (`^-?0\d`). Record what was cast and what was left
   as text with a reason in the existing `type_warnings` JSON column, and
   surface it in the `download_resource` response.
-- [ ] **B5 — Non-string and quote-containing column names** (`cache.py`,
+- [x] done — **B5 — Non-string and quote-containing column names** (`cache.py`,
   `tools/quality.py`). `df.rename(columns=str.strip)` raises on integer
   headers (e.g. `2020`); `"` in a column name breaks
   `_detect_numeric_varchars` and `profile_data`.

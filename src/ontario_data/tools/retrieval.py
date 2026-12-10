@@ -42,6 +42,7 @@ import httpx
 import pandas as pd
 from fastmcp import Context
 
+from ontario_data.cache import quote_identifier
 from ontario_data.ckan_client import CKANClient
 from ontario_data.server import DESTRUCTIVE, READONLY, mcp
 from ontario_data.staleness import compute_expires_at, get_staleness_info
@@ -186,7 +187,7 @@ async def download_resource(
             row_count=meta["row_count"],
             downloaded_at=str(meta["downloaded_at"]),
             staleness=staleness,
-            hint=f'Ready to query: SELECT * FROM "{table_name}" LIMIT 10. Use refresh_cache(resource_id=...) to re-download.',
+            hint=f"Ready to query: SELECT * FROM {quote_identifier(table_name)} LIMIT 10. Use refresh_cache(resource_id=...) to re-download.",
             **_type_conversion_fields(meta.get("type_warnings")),
         )
 
@@ -233,7 +234,7 @@ async def download_resource(
         row_count=len(df),
         columns=list(df.columns),
         dtypes={col: str(dtype) for col, dtype in df.dtypes.items()},
-        hint=f'Use query_cached tool with SQL like: SELECT * FROM "{table_name}" LIMIT 10',
+        hint=f"Use query_cached tool with SQL like: SELECT * FROM {quote_identifier(table_name)} LIMIT 10",
         **_type_conversion_fields(type_notes),
     )
 

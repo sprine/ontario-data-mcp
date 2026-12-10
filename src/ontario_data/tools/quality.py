@@ -34,6 +34,7 @@ from fastmcp import Context
 
 logger = logging.getLogger("ontario_data.quality")
 
+from ontario_data.cache import quote_identifier
 from ontario_data.server import READONLY, mcp
 from ontario_data.staleness import expected_update_days, parse_timestamp
 from ontario_data.formatting import md_response
@@ -107,20 +108,22 @@ async def profile_data(
     cache = get_cache(ctx)
     table_name = require_cached(cache, resource_id)
 
+    table = quote_identifier(table_name)
+
     # Use DuckDB's SUMMARIZE command — one query for all column stats
-    summary = cache.execute_sql_dict(f'SUMMARIZE SELECT * FROM "{table_name}"')
+    summary = cache.execute_sql_dict(f"SUMMARIZE SELECT * FROM {table}")
 
     # Get row count
-    row_count = cache.execute_sql(f'SELECT COUNT(*) FROM "{table_name}"')[0][0]
+    row_count = cache.execute_sql(f"SELECT COUNT(*) FROM {table}")[0][0]
 
     # Duplicate row check
-    columns = cache.execute_sql(f'DESCRIBE "{table_name}"')
-    col_names = ", ".join(f'"{col[0]}"' for col in columns)
+    columns = cache.execute_sql(f"DESCRIBE {table}")
+    col_names = ", ".join(quote_identifier(col[0]) for col in columns)
     dup_result = cache.execute_sql(
-        f'SELECT count(*) FROM ('
-        f'SELECT {col_names}, count(*) OVER (PARTITION BY {col_names}) as _cnt '
-        f'FROM "{table_name}"'
-        f') WHERE _cnt > 1'
+        f"SELECT count(*) FROM ("
+        f"SELECT count(*) OVER (PARTITION BY {col_names}) as _cnt "
+        f"FROM {table}"
+        f") WHERE _cnt > 1"
     )
     duplicate_rows = dup_result[0][0] if dup_result else 0
 

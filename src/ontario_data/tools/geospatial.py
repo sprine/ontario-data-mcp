@@ -40,6 +40,7 @@ import zipfile
 
 from fastmcp import Context
 
+from ontario_data.cache import quote_identifier
 from ontario_data.server import READONLY, mcp
 from ontario_data.formatting import format_records, md_response
 from ontario_data.utils import (
@@ -202,7 +203,7 @@ async def load_geodata(
         geometry_types=df["geometry_type"].unique().tolist() if "geometry_type" in df.columns else [],
         bounds={"minx": bounds[0], "miny": bounds[1], "maxx": bounds[2], "maxy": bounds[3]} if bounds is not None else None,
         crs=str(gdf.crs) if hasattr(gdf, "crs") and gdf.crs else None,
-        hint=f'Query with: SELECT * FROM "{table_name}" LIMIT 10',
+        hint=f"Query with: SELECT * FROM {quote_identifier(table_name)} LIMIT 10",
     )
 
 
@@ -234,6 +235,7 @@ async def spatial_query(
 
     cache = get_cache(ctx)
     table_name = require_cached(cache, resource_id)
+    table = quote_identifier(table_name)
 
     if not cache.has_spatial_extension:
         raise SpatialExtensionError(
@@ -262,7 +264,7 @@ async def spatial_query(
                 ST_GeomFromText(geometry_wkt),
                 ST_Point(?, ?)
             ) as distance
-            FROM "{table_name}"
+            FROM {table}
             WHERE geometry_wkt IS NOT NULL
             AND ST_Contains(ST_GeomFromText(geometry_wkt), ST_Point(?, ?))
             LIMIT {limit}
@@ -279,7 +281,7 @@ async def spatial_query(
         sql = f"""
             WITH centroid AS (
                 SELECT ST_Centroid(ST_GeomFromText(geometry_wkt)) AS c, *
-                FROM "{table_name}"
+                FROM {table}
                 WHERE geometry_wkt IS NOT NULL
                   AND ST_Y(ST_Centroid(ST_GeomFromText(geometry_wkt)))
                       BETWEEN ? - ? AND ? + ?
@@ -306,7 +308,7 @@ async def spatial_query(
     elif operation == "within_bbox" and bbox and len(bbox) == 4:
         sql = f"""
             SELECT *
-            FROM "{table_name}"
+            FROM {table}
             WHERE geometry_wkt IS NOT NULL
             AND ST_Intersects(
                 ST_GeomFromText(geometry_wkt),
@@ -327,7 +329,7 @@ async def spatial_query(
         # Provide context when no results found
         parts = [format_records(records, row_count=0)]
         try:
-            total = cache.execute_sql(f'SELECT COUNT(*) FROM "{table_name}" WHERE geometry_wkt IS NOT NULL')[0][0]
+            total = cache.execute_sql(f'SELECT COUNT(*) FROM {table} WHERE geometry_wkt IS NOT NULL')[0][0]
             if total > 0:
                 context = f"No features found"
                 if operation == "within_radius":

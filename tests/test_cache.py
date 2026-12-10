@@ -82,6 +82,45 @@ class TestStoreDataFrame:
         assert abs(rows[0]["measurement"] - 1.23e-5) < 1e-10
 
 
+class TestAwkwardColumnNames:
+    """B5: headers are not always tidy strings."""
+
+    def test_integer_headers(self, cache):
+        # e.g. a spreadsheet with year columns; str.strip raised TypeError on these.
+        df = pd.DataFrame({"region": ["a", "b"], 2020: [1, 2], 2021: [3, 4]})
+        cache.store_resource("r_int", "ds1", "t_int", df, "http://example.com")
+        rows = cache.query('SELECT region, "2020", "2021" FROM t_int ORDER BY region')
+        assert rows == [{"region": "a", "2020": 1, "2021": 3}, {"region": "b", "2020": 2, "2021": 4}]
+
+    def test_mixed_header_types_are_stripped(self, cache):
+        df = pd.DataFrame({" name ": ["a"], 1.5: [1], None: [2]})
+        cache.store_resource("r_mix", "ds1", "t_mix", df, "http://example.com")
+        assert [c[0] for c in cache.execute_sql("DESCRIBE t_mix")] == ["name", "1.5", "None"]
+
+    def test_caller_dataframe_is_not_mutated(self, cache):
+        df = pd.DataFrame({2020: [1], " x ": [2]})
+        cache.store_resource("r_mut", "ds1", "t_mut", df, "http://example.com")
+        assert list(df.columns) == [2020, " x "]
+
+    def test_double_quote_in_column_name(self, cache):
+        # Broke _detect_numeric_varchars: the name was interpolated unescaped.
+        df = pd.DataFrame({'height (5\'10")': ["1", "2"], 'say "hi"': ["x", "y"]})
+        notes = cache.store_resource("r_q", "ds1", "t_q", df, "http://example.com")
+        types = {c[0]: str(c[1]) for c in cache.execute_sql("DESCRIBE t_q")}
+        assert types == {'height (5\'10")': "DOUBLE", 'say "hi"': "VARCHAR"}
+        assert [n["column"] for n in notes] == ['height (5\'10")']
+        assert cache.query('SELECT "say ""hi""" AS v FROM t_q ORDER BY 1') == [{"v": "x"}, {"v": "y"}]
+
+    def test_double_quote_in_table_name(self, cache):
+        df = pd.DataFrame({"a": [1]})
+        cache.store_resource("r_tq", "ds1", 'ds_we"ird', df, "http://example.com")
+        assert cache.query('SELECT a FROM "ds_we""ird"') == [{"a": 1}]
+        cache.store_resource("r_tq", "ds1", 'ds_we"ird', pd.DataFrame({"a": [2]}), "http://example.com")
+        assert cache.query('SELECT a FROM "ds_we""ird"') == [{"a": 2}]
+        cache.remove_resource("r_tq")
+        assert cache.execute_sql("SELECT count(*) FROM duckdb_tables() WHERE table_name LIKE 'ds_we%'")[0][0] == 0
+
+
 def _col_types(cache, table):
     return {c[0]: str(c[1]) for c in cache.execute_sql(f'DESCRIBE "{table}"')}
 
