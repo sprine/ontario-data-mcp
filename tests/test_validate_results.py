@@ -295,12 +295,23 @@ class TestNumericTolerance:
 
 
 # ---------------------------------------------------------------------------
-# Check 2: Data Stability
+# Check 2: Data Currency
 # ---------------------------------------------------------------------------
 
 
-class TestDataStability:
-    def test_stable_data(self, cache):
+def _age_table(cache, resource_id, *, downloaded_days_ago, expires_in_days):
+    """Rewrite a cache entry's timestamps (naive UTC, as store_resource writes them)."""
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    cache.execute_sql(
+        "UPDATE _cache_metadata SET downloaded_at = ?, expires_at = ? WHERE resource_id = ?",
+        [now - timedelta(days=downloaded_days_ago), now + timedelta(days=expires_in_days), resource_id],
+    )
+
+
+class TestDataCurrency:
+    def test_fresh_data_passes_and_reports_download_time(self, cache):
         _store(cache, "t_stable", pd.DataFrame({"x": [1]}))
         result = validate(
             sql='SELECT * FROM "t_stable"',
@@ -308,24 +319,103 @@ class TestDataStability:
             cache=cache,
         )
         assert result.valid is True
-        assert any("stable" in s for s in result.steps)
+        step = next(s for s in result.steps if "t_stable" in s)
+        assert "downloaded 20" in step and "UTC" in step
+        assert "fresh" in step
+        assert "not a check against the live source" in step
+        # I4: nothing claims the data "is stable" any more.
+        assert not any("stable" in s.replace("t_stable", "") for s in result.steps)
 
-    def test_table_removed(self, cache):
-        """If table is removed between query and stability check, report it."""
-        _store(cache, "t_removed", pd.DataFrame({"x": [1]}))
-        # Validate will query successfully, then we need the table gone for stability.
-        # Since validate runs both checks sequentially and the table exists throughout,
-        # we can't easily test removal without mocking. Test via direct function call.
-        from ontario_data.validate_results import _check_data_stability
+    def test_stale_table_makes_a_matching_claim_unverifiable(self, cache):
+        """I4: this used to PASS with "data is stable"."""
+        _store(cache, "t_old", pd.DataFrame({"x": [1]}))
+        _age_table(cache, "r1", downloaded_days_ago=90, expires_in_days=-60)
 
-        # Check stability for a table that was never stored
-        valid, steps = _check_data_stability(
+        result = validate(sql='SELECT * FROM "t_old"', claim="x is 1.", cache=cache)
+
+        assert result.valid is None
+        assert "stale" in result.summary
+        step = next(s for s in result.steps if "t_old" in s)
+        assert "(90 days ago)" in step
+        assert "**stale**" in step
+        assert 'refresh_cache(resource_id="r1")' in step
+
+    def test_mismatch_on_stale_data_is_still_a_failure(self, cache):
+        _store(cache, "t_old", pd.DataFrame({"x": [1]}))
+        _age_table(cache, "r1", downloaded_days_ago=90, expires_in_days=-60)
+
+        result = validate(sql='SELECT * FROM "t_old"', claim="x is 7.", cache=cache)
+
+        assert result.valid is False
+        assert "does not match" in result.summary
+
+    def test_untracked_table_makes_a_matching_claim_unverifiable(self, cache):
+        """A table with no cache record has no known age."""
+        cache.execute_sql('CREATE TABLE "t_orphan" AS SELECT 1 AS x')
+
+        result = validate(sql='SELECT * FROM "t_orphan"', claim="x is 1.", cache=cache)
+
+        assert result.valid is None
+        assert any("no cache record" in s for s in result.steps)
+
+    def test_one_stale_table_in_a_join_is_enough(self, cache):
+        _store(cache, "t_a", pd.DataFrame({"id": [1], "val": [10]}), resource_id="ra", dataset_id="dsa")
+        _store(cache, "t_b", pd.DataFrame({"id": [1]}), resource_id="rb", dataset_id="dsb")
+        _age_table(cache, "rb", downloaded_days_ago=40, expires_in_days=-10)
+
+        result = validate(
+            sql='SELECT "t_a".val FROM "t_a" JOIN "t_b" ON "t_a".id = "t_b".id', claim="val is 10.", cache=cache,
+        )
+
+        assert result.valid is None
+        assert any("t_a" in s and "fresh" in s for s in result.steps)
+        assert any("t_b" in s and "**stale**" in s for s in result.steps)
+
+    def test_no_tables_does_not_block_a_pass(self, cache):
+        result = validate(sql="SELECT 42 AS answer", claim="The answer is 42.", cache=cache)
+        assert result.valid is True
+        assert any("data currency not checked" in s for s in result.steps)
+
+    def test_table_without_record(self, cache):
+        from ontario_data.validate_results import _check_data_currency
+
+        ok, steps = _check_data_currency(
             sql='SELECT * FROM "nonexistent_table"',
             cache=cache,
             query_started_at=0,
         )
-        assert valid is False
-        assert any("no longer cached" in s for s in steps)
+        assert ok is False
+        assert any("no cache record" in s for s in steps)
+
+    def test_redownload_during_validation_is_reported(self, cache):
+        from ontario_data.validate_results import _check_data_currency
+
+        _store(cache, "t_new", pd.DataFrame({"x": [1]}))
+        ok, steps = _check_data_currency(sql='SELECT * FROM "t_new"', cache=cache, query_started_at=0)
+        assert ok is False
+        assert any("re-downloaded while validating" in s for s in steps)
+
+    def test_recent_download_reads_naturally(self, cache):
+        import time
+
+        from ontario_data.validate_results import _check_data_currency, _format_age
+
+        _store(cache, "t_new", pd.DataFrame({"x": [1]}))
+        ok, steps = _check_data_currency(sql='SELECT * FROM "t_new"', cache=cache, query_started_at=time.time() + 5)
+        assert ok is True
+        assert "(less than an hour ago)" in steps[0]
+        assert [_format_age(h) for h in (1.0, 5.2, 47.0, 72.0)] == ["1 hour", "5 hours", "47 hours", "3 days"]
+
+    async def test_tool_reports_unverifiable(self, cache):
+        from ontario_data.tools.validation import validate_result
+
+        _store(cache, "t_old", pd.DataFrame({"x": [1]}))
+        _age_table(cache, "r1", downloaded_days_ago=90, expires_in_days=-60)
+
+        text = await validate_result(sql='SELECT * FROM "t_old"', claim="x is 1.", ctx=make_mock_context(cache))
+
+        assert text.startswith("**Validation: UNVERIFIABLE**")
+        assert "**Check 2 — Data Currency:**" in text
 
     def test_join_covers_all_tables(self, cache):
         _store(cache, "t_a", pd.DataFrame({"id": [1], "val": [10]}),
@@ -337,10 +427,10 @@ class TestDataStability:
             claim="id 1 has val 10 and name is \"foo\".",
             cache=cache,
         )
-        # Both tables should be checked for stability
-        stability_steps = [s for s in result.steps if "stable" in s or "t_a" in s or "t_b" in s]
-        assert any("t_a" in s for s in stability_steps)
-        assert any("t_b" in s for s in stability_steps)
+        # Both tables are reported in the currency check
+        currency_steps = result.steps[result.steps.index("**Check 2 — Data Currency:**"):]
+        assert any("t_a" in s for s in currency_steps)
+        assert any("t_b" in s for s in currency_steps)
 
 
 # ---------------------------------------------------------------------------

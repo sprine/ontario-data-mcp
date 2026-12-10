@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ontario_data.cache import CacheManager, InvalidQueryError, QuerySyntaxError
+from ontario_data.staleness import parse_timestamp, staleness_from_timestamps
 
 logger = logging.getLogger("ontario_data.validate_results")
 
@@ -264,72 +265,87 @@ def _check_claim_vs_results(
     return False, steps
 
 
-def _check_data_stability(
+def _check_data_currency(
     sql: str, cache: CacheManager, query_started_at: float
 ) -> tuple[bool | None, list[str]]:
-    """Check 2: Verify underlying data hasn't changed since query execution."""
+    """Check 2: how current is the cached data the query ran against?
+
+    Reports each table's download time and whether it is past its refresh
+    window. This cannot tell whether the *source* has changed since the
+    download; it only says how old the local copy is.
+
+    Returns (True, steps) when every table is fresh, (False, steps) when the
+    result cannot be vouched for (a table is stale, has no cache record, or
+    was re-downloaded while validating), and (None, steps) when the SQL names
+    no tables, so there is nothing to check.
+    """
     steps: list[str] = []
-    table_names = _TABLE_RE.findall(sql)
+    table_names = list(dict.fromkeys(_TABLE_RE.findall(sql)))
 
     if not table_names:
-        steps.append("No table names found in SQL — skipping stability check.")
+        steps.append("No table names found in SQL — data currency not checked.")
         return None, steps
 
     metadata_list = cache.get_tables_metadata(table_names)
     meta_by_table = {m["table_name"]: m for m in metadata_list}
 
-    all_stable = True
+    all_current = True
     for table in table_names:
         meta = meta_by_table.get(table)
         if meta is None:
-            steps.append(f"Table \"{table}\" is no longer cached.")
-            all_stable = False
-            continue
-
-        downloaded_at = meta.get("downloaded_at")
-        if downloaded_at is None:
-            steps.append(f"Table \"{table}\" has no download timestamp.")
-            all_stable = False
-            continue
-
-        # Convert to epoch for comparison.  DuckDB returns TIMESTAMP as
-        # a Python datetime (naive, UTC).  list_cached() stringifies it,
-        # but get_tables_metadata() returns the raw datetime.
-        try:
-            from datetime import datetime, timezone
-
-            if isinstance(downloaded_at, datetime):
-                dt = downloaded_at
-            else:
-                dt = datetime.fromisoformat(str(downloaded_at).replace("Z", "+00:00"))
-            # Treat naive timestamps as UTC
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            dl_epoch = dt.timestamp()
-        except (ValueError, AttributeError, TypeError):
-            steps.append(f"Table \"{table}\" has unparseable download timestamp.")
-            all_stable = False
-            continue
-
-        if dl_epoch > query_started_at:
             steps.append(
-                f"Table \"{table}\" was refreshed during validation — "
+                f"Table \"{table}\" has no cache record (removed, or never downloaded) — "
+                f"its age cannot be determined."
+            )
+            all_current = False
+            continue
+
+        # DuckDB returns TIMESTAMP as a naive datetime holding UTC;
+        # parse_timestamp also accepts the stringified form.
+        downloaded_at = parse_timestamp(meta.get("downloaded_at"))
+        if downloaded_at is None:
+            steps.append(f"Table \"{table}\" has no usable download timestamp — its age cannot be determined.")
+            all_current = False
+            continue
+
+        staleness = staleness_from_timestamps(downloaded_at, parse_timestamp(meta.get("expires_at")))
+        when = f"downloaded {downloaded_at:%Y-%m-%d %H:%M} UTC ({_format_age(staleness['age_hours'])} ago)"
+
+        if downloaded_at.timestamp() > query_started_at:
+            steps.append(
+                f"Table \"{table}\" was re-downloaded while validating ({when}) — "
                 f"re-run the full analysis."
             )
-            all_stable = False
+            all_current = False
+        elif staleness["is_stale"]:
+            steps.append(
+                f"Table \"{table}\": {when} — **stale**, past its refresh window "
+                f"(since {staleness['expires_at'][:16]} UTC). The source may have newer data: "
+                f"run refresh_cache(resource_id=\"{meta['resource_id']}\") and validate again."
+            )
+            all_current = False
         else:
-            steps.append(f"Table \"{table}\": data is stable (not refreshed since query).")
+            steps.append(
+                f"Table \"{table}\": {when} — fresh (refresh due {staleness['expires_at'][:16]} UTC). "
+                f"This is the age of the local copy, not a check against the live source."
+            )
 
-    if all_stable:
-        return True, steps
-    return False, steps
+    return all_current, steps
+
+
+def _format_age(hours: float) -> str:
+    if hours < 1:
+        return "less than an hour"
+    if hours < 48:
+        return f"{hours:.0f} hour{'s' if round(hours) != 1 else ''}"
+    return f"{hours / 24:.0f} days"
 
 
 def validate(sql: str, claim: str, cache: CacheManager) -> ValidationResult:
     """Validate that a claim is supported by query results.
 
     Executes the SQL, extracts verifiable facts from the claim, and checks
-    them against the actual data. Also verifies data stability.
+    them against the actual data. Also reports how current the cached data is.
     """
     # Guard against oversized claims
     if len(claim) > _MAX_CLAIM_LENGTH:
@@ -346,23 +362,28 @@ def validate(sql: str, claim: str, cache: CacheManager) -> ValidationResult:
     # Check 1: Claim vs query results
     claim_valid, claim_steps = _check_claim_vs_results(sql, claim, cache)
 
-    # Check 2: Data stability (always runs)
-    stability_valid, stability_steps = _check_data_stability(sql, cache, query_started_at)
+    # Check 2: Data currency (always runs)
+    currency_ok, currency_steps = _check_data_currency(sql, cache, query_started_at)
 
     # Combine results
     all_steps = ["**Check 1 — Claim vs Query Results:**", *claim_steps]
-    all_steps += ["", "**Check 2 — Data Stability:**", *stability_steps]
+    all_steps += ["", "**Check 2 — Data Currency:**", *currency_steps]
 
-    # Overall verdict
-    if claim_valid is False or stability_valid is False:
+    # Overall verdict. A mismatch is a failure whatever the data's age. A
+    # match only passes when the data behind it can be vouched for: numbers
+    # that agree with a stale or untracked table are unverifiable, not right.
+    if claim_valid is False:
         valid = False
-        if claim_valid is False and stability_valid is False:
-            summary = "Claim does not match data, and underlying data may have changed."
-        elif claim_valid is False:
-            summary = "Claim does not match the query results."
-        else:
-            summary = "Data was modified during validation — results may be stale."
-    elif claim_valid is True and stability_valid is not False:
+        summary = "Claim does not match the query results."
+        if currency_ok is False:
+            summary += " The cached data is also stale or untracked (see Check 2)."
+    elif claim_valid is True and currency_ok is False:
+        valid = None
+        summary = (
+            "The claim matches the cached data, but that data is stale or untracked (see Check 2), "
+            "so the claim cannot be confirmed as current. Refresh the data and validate again."
+        )
+    elif claim_valid is True:
         valid = True
         summary = (
             "All extracted facts match the query results. "

@@ -43,7 +43,9 @@ async def validate_result(
 
     Call this after making a data claim to verify it against the source.
     Re-executes the SQL, extracts numbers and terms from the claim, and
-    checks them against the actual data.
+    checks them against the actual data. Also reports when each cached table
+    was downloaded: a claim that matches stale or untracked data is returned
+    as UNVERIFIABLE, not PASS — refresh the data and validate again.
 
     Args:
         sql: The SQL query that produced the data backing the claim
