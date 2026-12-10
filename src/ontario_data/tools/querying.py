@@ -33,6 +33,7 @@ imply purposeful data extraction. Different mental models, different use cases.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any
@@ -248,27 +249,8 @@ async def sql_query(
     return format_records(clean_records, row_count=len(clean_records), fields=field_info)
 
 
-@mcp.tool(annotations=READONLY, output_schema=_QUERY_CACHED_OUTPUT_SCHEMA)
-async def query_cached(
-    sql: str,
-    ctx: Context = None,
-) -> ToolResult:
-    """Run a SQL query against locally cached data in DuckDB.
-
-    Use table names from download_resource or cache_info.
-    Supports full DuckDB SQL: aggregations, window functions, CTEs, JOINs across tables.
-
-    Use SUM(quantity_col) not COUNT(*) when rows contain per-row counts (e.g.
-    a "count" or "number_of" column). COUNT(*) counts rows, not quantities.
-    Column names vary across resources in the same dataset — always DESCRIBE first.
-    Use SELECT * RENAME ("old col" AS new_col) to normalize column names when joining across datasets.
-    Values containing semicolons should be matched with LIKE patterns, not = equality.
-    Quote table names with double quotes in SQL.
-
-    Args:
-        sql: SQL query (e.g. SELECT * FROM "ds_my_table_abc12345" LIMIT 10)
-    """
-    cache = get_cache(ctx)
+def _run_cached_query(cache, sql: str) -> ToolResult:
+    """Execute a query_cached request. Synchronous: call it via asyncio.to_thread."""
     try:
         results, fields = cache.query_with_meta(sql, max_rows=MAX_QUERY_ROWS)
 
@@ -356,6 +338,31 @@ async def query_cached(
         hints = ["Quote table names with double quotes."]
         augmented = f"{e}\n\nAvailable tables: {table_names}\nHints: {' '.join(hints)}"
         raise InvalidQueryError(augmented) from e
+
+
+@mcp.tool(annotations=READONLY, output_schema=_QUERY_CACHED_OUTPUT_SCHEMA)
+async def query_cached(
+    sql: str,
+    ctx: Context = None,
+) -> ToolResult:
+    """Run a SQL query against locally cached data in DuckDB.
+
+    Use table names from download_resource or cache_info.
+    Supports full DuckDB SQL: aggregations, window functions, CTEs, JOINs across tables.
+
+    Use SUM(quantity_col) not COUNT(*) when rows contain per-row counts (e.g.
+    a "count" or "number_of" column). COUNT(*) counts rows, not quantities.
+    Column names vary across resources in the same dataset — always DESCRIBE first.
+    Use SELECT * RENAME ("old col" AS new_col) to normalize column names when joining across datasets.
+    Values containing semicolons should be matched with LIKE patterns, not = equality.
+    Quote table names with double quotes in SQL.
+
+    Args:
+        sql: SQL query (e.g. SELECT * FROM "ds_my_table_abc12345" LIMIT 10)
+    """
+    # DuckDB work blocks; keep it off the event loop so other requests
+    # (and progress/cancellation messages) are still served meanwhile.
+    return await asyncio.to_thread(_run_cached_query, get_cache(ctx), sql)
 
 
 @mcp.tool(annotations=READONLY)

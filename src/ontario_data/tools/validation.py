@@ -24,6 +24,8 @@ against final output rows only.
 """
 from __future__ import annotations
 
+import asyncio
+
 from fastmcp import Context
 
 from ontario_data.server import READONLY, mcp
@@ -49,7 +51,8 @@ async def validate_result(
                12,345 building permits in 2023")
     """
     cache = get_cache(ctx)
-    result = validate(sql, claim, cache)
+    # Re-runs the query, so it blocks for as long as the query does.
+    result = await asyncio.to_thread(validate, sql, claim, cache)
 
     # Format as narrative markdown
     if result.valid is True:

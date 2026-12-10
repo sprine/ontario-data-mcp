@@ -31,6 +31,8 @@ with many resources.
 """
 from __future__ import annotations
 
+import asyncio
+
 from fastmcp import Context
 from fastmcp.tools.tool import ToolResult
 
@@ -90,8 +92,8 @@ async def get_dataset_info(
     """
     portal, _bare_id, ds = await resolve_dataset(ctx, dataset_id)
     _, cache = get_deps(ctx, portal)
-    if not cache.get_dataset_metadata(ds["id"]):
-        cache.store_dataset_metadata(ds["id"], ds)
+    if not await asyncio.to_thread(cache.get_dataset_metadata, ds["id"]):
+        await asyncio.to_thread(cache.store_dataset_metadata, ds["id"], ds)
 
     resources = []
     for r in ds.get("resources", []):

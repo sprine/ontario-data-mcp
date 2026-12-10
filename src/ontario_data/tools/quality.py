@@ -27,6 +27,7 @@ than hoping the model writes the right incantation every time.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
@@ -103,26 +104,31 @@ async def profile_data(
         resource_id: Resource ID (must be cached)
     """
     cache = get_cache(ctx)
-    table_name = require_cached(cache, resource_id)
+    def _profile():
+        table_name = require_cached(cache, resource_id)
 
-    table = quote_identifier(table_name)
+        table = quote_identifier(table_name)
 
-    # Use DuckDB's SUMMARIZE command — one query for all column stats
-    summary = cache.execute_sql_dict(f"SUMMARIZE SELECT * FROM {table}")
+        # Use DuckDB's SUMMARIZE command — one query for all column stats
+        summary = cache.execute_sql_dict(f"SUMMARIZE SELECT * FROM {table}")
 
-    # Get row count
-    row_count = cache.execute_sql(f"SELECT COUNT(*) FROM {table}")[0][0]
+        # Get row count
+        row_count = cache.execute_sql(f"SELECT COUNT(*) FROM {table}")[0][0]
 
-    # Duplicate row check
-    columns = cache.execute_sql(f"DESCRIBE {table}")
-    col_names = ", ".join(quote_identifier(col[0]) for col in columns)
-    dup_result = cache.execute_sql(
-        f"SELECT count(*) FROM ("
-        f"SELECT count(*) OVER (PARTITION BY {col_names}) as _cnt "
-        f"FROM {table}"
-        f") WHERE _cnt > 1"
-    )
-    duplicate_rows = dup_result[0][0] if dup_result else 0
+        # Duplicate row check
+        columns = cache.execute_sql(f"DESCRIBE {table}")
+        col_names = ", ".join(quote_identifier(col[0]) for col in columns)
+        dup_result = cache.execute_sql(
+            f"SELECT count(*) FROM ("
+            f"SELECT count(*) OVER (PARTITION BY {col_names}) as _cnt "
+            f"FROM {table}"
+            f") WHERE _cnt > 1"
+        )
+        duplicate_rows = dup_result[0][0] if dup_result else 0
+        return table_name, summary, row_count, duplicate_rows
+
+    # SUMMARIZE and the duplicate scan read the whole table; run them off the event loop.
+    table_name, summary, row_count, duplicate_rows = await asyncio.to_thread(_profile)
 
     return md_response(
         resource_id=resource_id,

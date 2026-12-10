@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 
 import duckdb
@@ -15,8 +16,8 @@ from ontario_data.utils import get_cache, get_deps, get_lifespan_state, parse_po
 async def cache_index(ctx: Context) -> str:
     """List of all locally cached datasets with freshness info."""
     cache = get_cache(ctx)
-    cached = cache.list_cached()
-    stats = cache.get_stats()
+    cached = await asyncio.to_thread(cache.list_cached)
+    stats = await asyncio.to_thread(cache.get_stats)
     return json.dumps({
         "total_cached": stats["table_count"],
         "total_rows": stats["total_rows"],
@@ -30,15 +31,15 @@ async def dataset_metadata(dataset_id: str, ctx: Context) -> str:
     """Full metadata for a specific dataset (supports prefixed IDs like toronto:abc)."""
     cache = get_cache(ctx)
     _, bare_id = parse_portal_id(dataset_id, set(PORTALS.keys()))
-    meta = cache.get_dataset_metadata(bare_id)
+    meta = await asyncio.to_thread(cache.get_dataset_metadata, bare_id)
     if not meta:
         _, _, meta = await resolve_dataset(ctx, dataset_id)
         canonical_id = meta.get("id", bare_id)
-        cache.store_dataset_metadata(canonical_id, meta)
+        await asyncio.to_thread(cache.store_dataset_metadata, canonical_id, meta)
         # Also store under the bare_id if it differs (e.g. slug vs UUID)
         # so future lookups by slug hit the cache
         if bare_id != canonical_id:
-            cache.store_dataset_metadata(bare_id, meta)
+            await asyncio.to_thread(cache.store_dataset_metadata, bare_id, meta)
     return json.dumps(meta, indent=2, default=str)
 
 
@@ -81,21 +82,24 @@ async def schema_resource(table_name: str, ctx: Context) -> str:
     # table_name comes straight from the URI and these statements run on the
     # trusted (unsandboxed) connection, so only names the cache itself
     # recorded are accepted, and they are still quoted properly.
-    if not cache.is_cached_table(table_name):
-        return not_found
-    table = quote_identifier(table_name)
+    def _read():
+        if not cache.is_cached_table(table_name):
+            return None
+        table = quote_identifier(table_name)
+        try:
+            columns = cache.execute_sql_dict(f"DESCRIBE {table}")
+        except duckdb.Error:
+            return None
+        try:
+            samples = cache.execute_sql_dict(f"SELECT * FROM {table} LIMIT 3")
+        except duckdb.Error:
+            samples = []
+        return columns, samples
 
-    # Get column info
-    try:
-        columns = cache.execute_sql_dict(f"DESCRIBE {table}")
-    except duckdb.Error:
+    found = await asyncio.to_thread(_read)
+    if found is None:
         return not_found
-
-    # Get sample rows
-    try:
-        samples = cache.execute_sql_dict(f"SELECT * FROM {table} LIMIT 3")
-    except duckdb.Error:
-        samples = []
+    columns, samples = found
 
     fields = []
     for col in columns:

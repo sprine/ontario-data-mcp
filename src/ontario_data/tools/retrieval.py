@@ -72,6 +72,35 @@ def _read_csv_bytes(content: bytes) -> pd.DataFrame:
         return pd.read_csv(io.BytesIO(content), encoding="latin-1")
 
 
+_TABULAR_FORMATS = frozenset({"CSV", "TXT", "XLS", "XLSX", "JSON", "GEOJSON"})
+
+
+def _parse_tabular_bytes(content: bytes, fmt: str) -> pd.DataFrame:
+    """Parse a downloaded file (one of _TABULAR_FORMATS) into a DataFrame."""
+    if fmt in ("CSV", "TXT"):
+        return _read_csv_bytes(content)
+    if fmt in ("XLS", "XLSX"):
+        return pd.read_excel(io.BytesIO(content))
+    if fmt == "JSON":
+        return pd.read_json(io.BytesIO(content))
+    if fmt == "GEOJSON":
+        import geopandas as gpd
+        gdf = gpd.read_file(io.BytesIO(content))
+        df = pd.DataFrame(gdf)
+        if "geometry" in df.columns:
+            df["geometry_wkt"] = gdf["geometry"].apply(lambda g: g.wkt if g else None)
+            df = df.drop(columns=["geometry"])
+        return df
+    raise ValueError(f"Unsupported format for tabular import: {fmt}")
+
+
+def _records_to_frame(records: list[dict[str, Any]]) -> pd.DataFrame:
+    """Datastore records as a DataFrame, without CKAN's internal `_id`-style columns."""
+    df = pd.DataFrame(records)
+    internal_cols = [c for c in df.columns if c.startswith("_")]
+    return df.drop(columns=internal_cols, errors="ignore")
+
+
 async def _download_resource_data(
     ckan: CKANClient,
     resource_id: str,
@@ -89,9 +118,7 @@ async def _download_resource_data(
     # Try datastore first (structured data)
     if resource.get("datastore_active"):
         result = await ckan.datastore_search_all(resource_id)
-        df = pd.DataFrame(result["records"])
-        internal_cols = [c for c in df.columns if c.startswith("_")]
-        df = df.drop(columns=internal_cols, errors="ignore")
+        df = await asyncio.to_thread(_records_to_frame, result["records"])
         if result.get("truncated"):
             # Travels with the frame so every caller (tool, CLI, refresh) can
             # report it; see truncation_warning().
@@ -104,22 +131,11 @@ async def _download_resource_data(
     # Download file directly using shared client with extended timeout
     content = await fetch_bounded(http_client, url)
 
-    if fmt in ("CSV", "TXT"):
-        df = _read_csv_bytes(content)
-    elif fmt in ("XLS", "XLSX"):
-        df = pd.read_excel(io.BytesIO(content))
-    elif fmt == "JSON":
-        df = pd.read_json(io.BytesIO(content))
-    elif fmt == "GEOJSON":
-        import geopandas as gpd
-        gdf = gpd.read_file(io.BytesIO(content))
-        df = pd.DataFrame(gdf)
-        if "geometry" in df.columns:
-            df["geometry_wkt"] = gdf["geometry"].apply(lambda g: g.wkt if g else None)
-            df = df.drop(columns=["geometry"])
-    else:
+    if fmt not in _TABULAR_FORMATS:
         raise ValueError(f"Unsupported format for tabular import: {fmt}. URL: {url}")
 
+    # Parsing a large file takes seconds; do it off the event loop.
+    df = await asyncio.to_thread(_parse_tabular_bytes, content, fmt)
     return df, resource, dataset
 
 
@@ -148,7 +164,7 @@ async def _download_arcgis_resource_data(
 
     csv_url = await client.get_download_url(resource_id, fmt="csv")
     if csv_url:
-        df = _read_csv_bytes(await fetch_bounded(http_client, csv_url))
+        df = await asyncio.to_thread(_read_csv_bytes, await fetch_bounded(http_client, csv_url))
         resource_meta = {
             "id": resource_id,
             "package_id": resource_id,
@@ -223,10 +239,14 @@ async def download_resource(
 
     cache = get_cache(ctx)
 
-    if cache.is_cached(bare_id):
-        table_name = cache.get_table_name(bare_id)
-        meta = cache.get_resource_meta(bare_id)
-        staleness = get_staleness_info(cache, bare_id)
+    def _cached_entry():
+        if not cache.is_cached(bare_id):
+            return None
+        return cache.get_table_name(bare_id), cache.get_resource_meta(bare_id), get_staleness_info(cache, bare_id)
+
+    entry = await asyncio.to_thread(_cached_entry)
+    if entry:
+        table_name, meta, staleness = entry
         return md_response(
             status="already_cached",
             table_name=table_name,
@@ -297,13 +317,16 @@ async def cache_info(ctx: Context = None) -> str:
     Returns size, table count, and details for every cached resource.
     """
     cache = get_cache(ctx)
-    stats = cache.get_stats()
-    cached = cache.list_cached()
+
+    def _read():
+        cached = cache.list_cached()
+        return cache.get_stats(), [(c, get_staleness_info(cache, c["resource_id"])) for c in cached]
+
+    stats, cached = await asyncio.to_thread(_read)
 
     # Add staleness info for each cached resource
     items = []
-    for c in cached:
-        staleness = get_staleness_info(cache, c["resource_id"])
+    for c, staleness in cached:
         size_bytes = c.get("size_bytes", 0) or 0
         items.append({
             "table_name": c["table_name"],
@@ -342,12 +365,12 @@ async def cache_manage(
             raise ValueError("resource_id is required for 'remove' action")
         configs = get_lifespan_state(ctx)["portal_configs"]
         _, bare_id = parse_portal_id(resource_id, set(configs.keys()))
-        cache.remove_resource(bare_id)
+        await asyncio.to_thread(cache.remove_resource, bare_id)
         return md_response(status="removed", resource_id=bare_id)
 
     elif action == "clear":
-        count = len(cache.list_cached())
-        cache.remove_all()
+        count = len(await asyncio.to_thread(cache.list_cached))
+        await asyncio.to_thread(cache.remove_all)
         return md_response(status="cleared", removed_count=count)
 
     else:
@@ -365,7 +388,7 @@ async def refresh_cache(
         resource_id: Specific resource to refresh (prefixed or bare ID), or omit to refresh all
     """
     cache = get_cache(ctx)
-    cached = cache.list_cached()
+    cached = await asyncio.to_thread(cache.list_cached)
 
     bare_id = None
     if resource_id:

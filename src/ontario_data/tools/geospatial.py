@@ -212,8 +212,9 @@ async def download_geo_resource_data(ckan, resource_id: str, http_client):
         raise ValueError(f"Resource '{resource_id}' has no download URL")
 
     content = await fetch_bounded(http_client, url)
-    gdf = _parse_geo_bytes(content, fmt)
-    return _geo_frame_to_table(gdf), resource, dataset
+    # Parsing and reprojecting is CPU-bound; keep it off the event loop.
+    df = await asyncio.to_thread(lambda: _geo_frame_to_table(_parse_geo_bytes(content, fmt)))
+    return df, resource, dataset
 
 
 @mcp.tool(annotations=READONLY)
@@ -243,8 +244,8 @@ async def load_geodata(
 
     cache = get_cache(ctx)
 
-    if cache.is_cached(bare_id) and not force_refresh:
-        table_name = cache.get_table_name(bare_id)
+    if not force_refresh and await asyncio.to_thread(cache.is_cached, bare_id):
+        table_name = await asyncio.to_thread(cache.get_table_name, bare_id)
         return md_response(status="already_cached", table_name=table_name)
 
     if not portal:
@@ -343,7 +344,7 @@ async def spatial_query(
         )
 
     cache = get_cache(ctx)
-    table_name = require_cached(cache, resource_id)
+    table_name = await asyncio.to_thread(require_cached, cache, resource_id)
     table = quote_identifier(table_name)
 
     if not cache.has_spatial_extension:
@@ -412,26 +413,29 @@ async def spatial_query(
         """
         params = list(bbox)
 
-    records = cache.execute_sql_dict(sql, params=params)
+    def _run() -> str:
+        records = cache.execute_sql_dict(sql, params=params)
 
-    if not records:
-        # Provide context when no results found
-        parts = [format_records(records, row_count=0)]
-        try:
-            total = cache.execute_sql(f'SELECT COUNT(*) FROM {table} WHERE geometry_wkt IS NOT NULL')[0][0]
-            if total > 0:
-                context = "No features found"
-                if operation == "within_radius":
-                    context += f" within {radius_km}km of ({latitude}, {longitude})"
-                elif operation == "contains_point":
-                    context += f" containing point ({latitude}, {longitude})"
-                context += f". The table has {total:,} features with geometry."
-                parts.append(context)
-        except duckdb.Error as exc:
-            logger.debug("Could not count features in %s: %s", table, exc)
-        return "\n".join(parts)
+        if not records:
+            # Provide context when no results found
+            parts = [format_records(records, row_count=0)]
+            try:
+                total = cache.execute_sql(f'SELECT COUNT(*) FROM {table} WHERE geometry_wkt IS NOT NULL')[0][0]
+                if total > 0:
+                    context = "No features found"
+                    if operation == "within_radius":
+                        context += f" within {radius_km}km of ({latitude}, {longitude})"
+                    elif operation == "contains_point":
+                        context += f" containing point ({latitude}, {longitude})"
+                    context += f". The table has {total:,} features with geometry."
+                    parts.append(context)
+            except duckdb.Error as exc:
+                logger.debug("Could not count features in %s: %s", table, exc)
+            return "\n".join(parts)
 
-    return format_records(records, row_count=len(records))
+        return format_records(records, row_count=len(records))
+
+    return await asyncio.to_thread(_run)
 
 
 @mcp.tool(annotations=READONLY)

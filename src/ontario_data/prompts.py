@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+
 from fastmcp import Context
 from fastmcp.prompts import Message
 
@@ -24,7 +26,7 @@ async def explore_topic(topic: str, ctx: Context = None) -> list[Message]:
     Searches for datasets, summarizes what's available, and suggests deep dives.
     """
     cache = get_cache(ctx)
-    cache_ctx = _format_cached_context(cache)
+    cache_ctx = await asyncio.to_thread(_format_cached_context, cache)
 
     return [
         Message(
@@ -48,7 +50,7 @@ async def explore_topic(topic: str, ctx: Context = None) -> list[Message]:
 async def data_investigation(dataset_id: str, ctx: Context = None) -> list[Message]:
     """Deep investigation of a specific dataset: schema, quality, statistics, insights."""
     cache = get_cache(ctx)
-    cache_ctx = _format_cached_context(cache)
+    cache_ctx = await asyncio.to_thread(_format_cached_context, cache)
 
     return [
         Message(
@@ -77,7 +79,7 @@ async def compare_data(dataset_ids: str, ctx: Context = None) -> list[Message]:
     """Side-by-side analysis of multiple datasets (comma-separated IDs, can be cross-portal)."""
     cache = get_cache(ctx)
     ids = [d.strip() for d in dataset_ids.split(",")]
-    cache_ctx = _format_cached_context(cache)
+    cache_ctx = await asyncio.to_thread(_format_cached_context, cache)
 
     return [
         Message(

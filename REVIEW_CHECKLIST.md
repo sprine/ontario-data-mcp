@@ -145,7 +145,7 @@ Say plainly in the commit message that the behaviour was not confirmed live.
 - [x] done — **T4 — 80 ruff errors, no config.** Add a `[tool.ruff]` section and a
   `ruff` dev dependency; fix the findings (no blanket ignores beyond what the
   intentional `E402` tool-registration imports need).
-- [ ] **I1 — Blocking calls on the event loop.** Move DuckDB queries, pandas /
+- [x] done — **I1 — Blocking calls on the event loop.** Move DuckDB queries, pandas /
   geopandas parsing and `validate()` in async tools to `asyncio.to_thread`.
 - [ ] **I3 — Truncation row count re-runs the query unsandboxed with no
   timeout.** Run it through the sandboxed, timed path.
