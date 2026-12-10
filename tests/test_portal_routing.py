@@ -514,3 +514,111 @@ class TestSkippedPortalsAreReported:
 
         assert "Skipped" not in await list_organizations(ctx=ctx)
         assert "Skipped" not in await list_topics(ctx=ctx)
+
+
+class TestFailuresWithoutAMessage:
+    """Timeouts often stringify to "": such a failure used to count as a success."""
+
+    def _clients(self, exc):
+        ok = AsyncMock()
+        ok.organization_list.return_value = [{"name": "org-on", "title": "Org", "package_count": 3}]
+        ok.tag_list.return_value = [{"name": "tag-on", "count": 2}]
+        ok.package_search.return_value = {
+            "count": 1,
+            "results": [{
+                "id": "ds-on", "title": "Parks", "organization": {"title": "Org"}, "tags": [],
+                "resources": [{"id": "r1", "name": "s", "format": "SHP", "size": 1}],
+            }],
+        }
+        silent = AsyncMock()
+        for method in (silent.organization_list, silent.tag_list, silent.package_search, silent.package_show):
+            method.side_effect = exc
+        return {"ontario": ok, "toronto": silent}
+
+    @pytest.fixture(params=["read_timeout", "connect_timeout", "asyncio_timeout", "bare_exception"])
+    def ctx(self, request, make_portal_context):
+        import asyncio
+
+        import httpx
+
+        exc = {
+            "read_timeout": httpx.ReadTimeout(""),
+            "connect_timeout": httpx.ConnectTimeout(""),
+            "asyncio_timeout": asyncio.TimeoutError(),
+            "bare_exception": RuntimeError(),
+        }[request.param]
+        assert str(exc) == ""
+        configs_subset = self._clients(exc)
+        context = make_portal_context(portal_clients=configs_subset)
+        context.lifespan_context["portal_configs"] = {
+            k: v for k, v in context.lifespan_context["portal_configs"].items() if k in configs_subset
+        }
+        context.expected_reason = "RuntimeError" if request.param == "bare_exception" else "request timed out"
+        return context
+
+    def _assert_skipped(self, text, ctx):
+        assert "*Skipped Toronto Open Data:*" in text
+        assert ctx.expected_reason in text
+
+    async def test_search_datasets(self, ctx):
+        from ontario_data.tools.discovery import search_datasets
+
+        result = await search_datasets(query="x", ctx=ctx)  # used to raise AttributeError
+        assert "ontario:ds-on" in result
+        self._assert_skipped(result, ctx)
+
+    async def test_list_organizations(self, ctx):
+        from ontario_data.tools.discovery import list_organizations
+
+        result = await list_organizations(ctx=ctx)
+        assert "org-on" in result
+        self._assert_skipped(result, ctx)
+
+    async def test_list_topics(self, ctx):
+        from ontario_data.tools.discovery import list_topics
+
+        result = await list_topics(ctx=ctx)
+        assert "tag-on" in result
+        self._assert_skipped(result, ctx)
+
+    async def test_list_geo_datasets(self, ctx):
+        from ontario_data.tools.geospatial import list_geo_datasets
+
+        result = await list_geo_datasets(ctx=ctx)
+        assert "ontario:ds-on" in result
+        assert "Searched CKAN portals only (Ontario Open Data)." in result
+        self._assert_skipped(result, ctx)
+
+    async def test_lookup_by_bare_id_reports_the_timeout(self, ctx):
+        from ontario_data.utils import resolve_dataset
+
+        ctx.lifespan_context["portal_clients"]["ontario"].package_show.side_effect = ValueError("Not found")
+        with pytest.raises(ValueError, match=r"toronto: (request timed out|RuntimeError)"):
+            await resolve_dataset(ctx, "some-dataset")
+
+
+class TestPortalErrorReason:
+    def test_reason_is_never_empty(self):
+        import asyncio
+
+        import httpx
+
+        from ontario_data.utils import PortalError
+
+        for exc in (httpx.ReadTimeout(""), asyncio.TimeoutError(), RuntimeError(), KeyError()):
+            error = PortalError.from_exception(exc)
+            assert error and error.strip()
+        assert PortalError.from_exception(httpx.ReadTimeout("")) == "request timed out (ReadTimeout)"
+        assert PortalError.from_exception(httpx.ReadTimeout("")).transient is True
+        assert PortalError.from_exception(httpx.ReadTimeout("slow host")) == "request timed out (slow host)"
+        assert PortalError.from_exception(ValueError("Not found")) == "Not found"
+        assert PortalError.from_exception(RuntimeError()) == "RuntimeError"
+
+    async def test_empty_success_is_not_a_failure(self, make_portal_context):
+        """`error is None` with an empty result is a success with nothing in it."""
+        from ontario_data.tools.discovery import list_organizations
+
+        empty = AsyncMock()
+        empty.organization_list.return_value = []
+        ctx = make_portal_context(portal_clients={"ontario": empty})
+        assert "Skipped" not in await list_organizations(portal="ontario", ctx=ctx)

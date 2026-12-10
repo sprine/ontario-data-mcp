@@ -136,7 +136,7 @@ async def search_datasets(
     results = []
     skipped = []
     for portal_key, result, error in raw:
-        if error:
+        if error is not None:
             skipped.append({"portal": portal_key, "portal_name": configs[portal_key].name, "reason": error})
         else:
             results.append(result)
@@ -156,7 +156,7 @@ def _with_skipped(text: str, ctx: Context, raw: list[tuple]) -> str:
     skipped = [
         {"portal": key, "portal_name": configs[key].name, "reason": error}
         for key, _, error in raw
-        if error
+        if error is not None
     ]
     return text + ("\n" + format_skipped_portals(skipped) if skipped else "")
 
@@ -194,8 +194,8 @@ async def list_organizations(
     raw = await fan_out(ctx, portal, _list_orgs)
     all_orgs = []
     for _, result, error in raw:
-        if result and not error:
-            all_orgs.extend(result)
+        if error is None:
+            all_orgs.extend(result or [])
     return _with_skipped(md_response(organizations=all_orgs), ctx, raw)
 
 
@@ -226,8 +226,8 @@ async def list_topics(
     raw = await fan_out(ctx, portal, _list_tags)
     all_tags = []
     for _, result, error in raw:
-        if result and not error:
-            all_tags.extend(result)
+        if error is None:
+            all_tags.extend(result or [])
 
     # Sort by count descending so the most-used tags come first
     all_tags.sort(key=lambda t: t.get("count", 0), reverse=True)

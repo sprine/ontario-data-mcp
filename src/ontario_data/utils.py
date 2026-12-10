@@ -156,7 +156,20 @@ class PortalError(str):
 
     @classmethod
     def from_exception(cls, exc: BaseException) -> PortalError:
-        return cls(str(exc), transient=is_transient_error(exc))
+        return cls(_describe_exception(exc), transient=is_transient_error(exc))
+
+
+def _describe_exception(exc: BaseException) -> str:
+    """A reason that is never empty.
+
+    Timeouts in particular often have no message at all (httpx.ReadTimeout(""),
+    asyncio.TimeoutError()); an empty reason made the failure look like a
+    success to anything that tested the error for truthiness.
+    """
+    text = str(exc).strip()
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError, asyncio.TimeoutError)):
+        return f"request timed out ({text})" if text else f"request timed out ({type(exc).__name__})"
+    return text or type(exc).__name__
 
 
 async def fan_out(
@@ -170,7 +183,8 @@ async def fan_out(
 
     first_match=False (default): asyncio.gather all portals, collect all results.
       Returns [(portal_key, result_or_None, error_or_None), ...]. An error is
-      a PortalError: the message as a str, with a ``transient`` flag.
+      a PortalError: the message as a str (never empty), with a ``transient``
+      flag. Test it with ``error is not None``, not truthiness.
     first_match=True: try portals sequentially in PORTALS dict order.
       Return on first success. Swallow errors and continue.
       On all-fail, return all errors so caller can build a diagnostic message.
