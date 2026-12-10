@@ -82,6 +82,92 @@ class TestStoreDataFrame:
         assert abs(rows[0]["measurement"] - 1.23e-5) < 1e-10
 
 
+def _col_types(cache, table):
+    return {c[0]: str(c[1]) for c in cache.execute_sql(f'DESCRIBE "{table}"')}
+
+
+class TestLosslessAutoCast:
+    """B4: a text column is cast to DOUBLE only if nothing is lost by it."""
+
+    def test_suppression_markers_are_not_nulled(self, cache):
+        # 9 of 10 numeric (> the old 80% threshold): "<5" used to become NULL.
+        values = [str(n) for n in range(10, 100, 10)] + ["<5"]
+        df = pd.DataFrame({"cases": values, "region": list("abcdefghij")})
+        notes = cache.store_resource("r_sup", "ds1", "t_sup", df, "http://example.com")
+
+        assert "VARCHAR" in _col_types(cache, "t_sup")["cases"]
+        stored = [r[0] for r in cache.execute_sql("SELECT cases FROM t_sup")]
+        assert sorted(stored) == sorted(values)
+        note = next(n for n in notes if n["column"] == "cases")
+        assert note["action"] == "kept_as_text"
+        assert "1 of 10" in note["reason"]
+        assert "'<5'" in note["reason"]
+
+    @pytest.mark.parametrize("marker", ["n/a", "*", "-", "..", "x"])
+    def test_other_markers_keep_column_as_text(self, cache, marker):
+        values = ["1", "2", "3", "4", "5", "6", "7", "8", "9", marker]
+        cache.store_resource("r_m", "ds1", "t_m", pd.DataFrame({"v": values}), "http://example.com")
+        assert "VARCHAR" in _col_types(cache, "t_m")["v"]
+        assert cache.execute_sql("SELECT count(*) FROM t_m WHERE v = ?", [marker])[0][0] == 1
+
+    def test_non_numeric_value_beyond_first_100_rows_is_seen(self, cache):
+        # The old detector looked at 100 distinct values only.
+        values = [str(n) for n in range(5000)] + ["n/a"]
+        cache.store_resource("r_big", "ds1", "t_big", pd.DataFrame({"v": values}), "http://example.com")
+        assert "VARCHAR" in _col_types(cache, "t_big")["v"]
+        assert cache.execute_sql("SELECT count(*) FROM t_big WHERE v = 'n/a'")[0][0] == 1
+
+    def test_leading_zeros_are_preserved(self, cache):
+        df = pd.DataFrame({"postal_prefix": ["00123", "04567", "10001"], "n": ["1", "2", "3"]})
+        notes = cache.store_resource("r_lz", "ds1", "t_lz", df, "http://example.com")
+
+        types = _col_types(cache, "t_lz")
+        assert "VARCHAR" in types["postal_prefix"]
+        assert types["n"] == "DOUBLE"
+        stored = [r[0] for r in cache.execute_sql("SELECT postal_prefix FROM t_lz ORDER BY 1")]
+        assert stored == ["00123", "04567", "10001"]
+        note = next(n for n in notes if n["column"] == "postal_prefix")
+        assert note["action"] == "kept_as_text"
+        assert "leading zeros" in note["reason"]
+
+    def test_zero_point_values_are_not_leading_zeros(self, cache):
+        df = pd.DataFrame({"rate": ["0.5", "0", "-0.25", "10.0"]})
+        cache.store_resource("r_z", "ds1", "t_z", df, "http://example.com")
+        assert _col_types(cache, "t_z")["rate"] == "DOUBLE"
+        assert [r[0] for r in cache.execute_sql("SELECT rate FROM t_z ORDER BY 1")] == [-0.25, 0.0, 0.5, 10.0]
+
+    def test_clean_column_is_cast_and_recorded(self, cache):
+        df = pd.DataFrame({"amount": ["1,234", "2,000,000.5", "7"], "name": ["a", "b", "c"]})
+        notes = cache.store_resource("r_ok", "ds1", "t_ok", df, "http://example.com")
+
+        assert _col_types(cache, "t_ok")["amount"] == "DOUBLE"
+        assert [r[0] for r in cache.execute_sql("SELECT amount FROM t_ok ORDER BY 1")] == [7.0, 1234.0, 2000000.5]
+        assert notes == [{
+            "column": "amount",
+            "action": "cast_to_double",
+            "reason": "all 3 non-blank values are numeric (thousands separators removed)",
+        }]
+
+    def test_blank_and_null_values_do_not_block_the_cast(self, cache):
+        df = pd.DataFrame({"v": ["1", "", "  ", None, " 2 "]})
+        cache.store_resource("r_bl", "ds1", "t_bl", df, "http://example.com")
+        assert _col_types(cache, "t_bl")["v"] == "DOUBLE"
+        assert cache.execute_sql("SELECT sum(v), count(v), count(*) FROM t_bl")[0] == (3.0, 2, 5)
+
+    def test_plain_text_columns_are_not_reported(self, cache):
+        df = pd.DataFrame({"name": ["Alice", "Bob"], "code": ["A1", "B2"]})
+        assert cache.store_resource("r_txt", "ds1", "t_txt", df, "http://example.com") == []
+        assert cache.get_resource_meta("r_txt")["type_warnings"] is None
+
+    def test_decisions_are_stored_in_type_warnings(self, cache):
+        df = pd.DataFrame({"cases": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "<5"], "year": ["2020"] * 10})
+        notes = cache.store_resource("r_tw", "ds1", "t_tw", df, "http://example.com")
+        assert cache.get_resource_meta("r_tw")["type_warnings"] == notes
+        assert {n["column"]: n["action"] for n in notes} == {
+            "cases": "kept_as_text", "year": "cast_to_double",
+        }
+
+
 class TestCacheQueries:
     def test_list_cached(self, cache):
         df = pd.DataFrame({"x": [1]})

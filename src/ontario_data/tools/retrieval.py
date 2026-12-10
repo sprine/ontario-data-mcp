@@ -142,6 +142,16 @@ async def _download_arcgis_resource_data(
     )
 
 
+def _type_conversion_fields(type_notes: list[dict] | None) -> dict[str, Any]:
+    """md_response fields describing store_resource's type decisions.
+
+    Empty when there is nothing to report, so the common case adds no noise.
+    """
+    if not type_notes:
+        return {}
+    return {"type_conversions": type_notes}
+
+
 @mcp.tool(annotations=READONLY)
 async def download_resource(
     resource_id: str,
@@ -151,7 +161,10 @@ async def download_resource(
 
     Supports CSV, XLSX, JSON, and datastore-active resources.
     If already cached, returns staleness info so you can decide whether to refresh.
-    Numeric columns stored as text are automatically cast to DOUBLE.
+    Text columns whose values are all numeric are cast to DOUBLE. A column that
+    also holds markers such as "<5" or "n/a", or codes with leading zeros, stays
+    text so nothing is lost; the response lists every such decision under
+    type_conversions.
 
     Workflow: search_datasets → get_dataset_info → download_resource → query_cached.
 
@@ -174,6 +187,7 @@ async def download_resource(
             downloaded_at=str(meta["downloaded_at"]),
             staleness=staleness,
             hint=f'Ready to query: SELECT * FROM "{table_name}" LIMIT 10. Use refresh_cache(resource_id=...) to re-download.',
+            **_type_conversion_fields(meta.get("type_warnings")),
         )
 
     if not portal:
@@ -192,7 +206,7 @@ async def download_resource(
     await ctx.report_progress(70, 100, "Storing in DuckDB...")
 
     table_name = make_table_name(dataset.get("name", ""), bare_id, portal=portal)
-    await asyncio.to_thread(
+    type_notes = await asyncio.to_thread(
         cache.store_resource,
         resource_id=bare_id,
         dataset_id=dataset.get("id", ""),
@@ -220,6 +234,7 @@ async def download_resource(
         columns=list(df.columns),
         dtypes={col: str(dtype) for col, dtype in df.dtypes.items()},
         hint=f'Use query_cached tool with SQL like: SELECT * FROM "{table_name}" LIMIT 10',
+        **_type_conversion_fields(type_notes),
     )
 
 

@@ -58,7 +58,7 @@ Ground rules for every item:
 
 ## Phase 2 — Cache correctness and data integrity
 
-- [ ] **B4 — Auto-cast to DOUBLE silently destroys data** (`cache.py`
+- [x] done — **B4 — Auto-cast to DOUBLE silently destroys data** (`cache.py`
   `_detect_numeric_varchars` / `store_resource`). `"<5"`, `"n/a"`, `"*"` become
   NULL; `"00123"` becomes `123.0`.
   Fix: only cast a column when *every* non-null, non-blank value in the whole

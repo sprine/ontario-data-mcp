@@ -199,6 +199,11 @@ def _validate_sql(sql: str) -> None:
             )
 
 
+def _examples(rows: list[tuple]) -> str:
+    """Format a few sample values for a type-decision reason."""
+    return ", ".join(repr(str(r[0])[:30]) for r in rows) or "?"
+
+
 class CacheManager:
     """DuckDB-backed cache and analytics engine for Ontario open data.
 
@@ -330,39 +335,96 @@ class CacheManager:
     def has_spatial_extension(self) -> bool:
         return self._has_spatial
 
-    @staticmethod
-    def _detect_numeric_varchars(conn, table_name: str) -> list[dict]:
-        """Detect VARCHAR columns whose values look numeric.
+    # Patterns (DuckDB/RE2 syntax) for values that may be cast to DOUBLE.
+    _PLAIN_NUMBER_RE = r"-?\d+\.?\d*([eE][+-]?\d+)?"
+    _COMMA_NUMBER_RE = r"-?\d{1,3}(,\d{3})+(\.\d+)?"
+    # "00123", "-007": an identifier or code, not a quantity. "0.5" is fine.
+    _LEADING_ZERO_RE = r"^-?0\d"
+    # A column this numeric that still cannot be cast is worth telling the
+    # user about; below it, it is simply a text column.
+    _MOSTLY_NUMERIC = 0.8
 
-        Returns a list of dicts with 'name', 'has_commas', and 'has_sci' keys.
+    @classmethod
+    def _detect_numeric_varchars(cls, conn, table_name: str) -> list[dict]:
+        """Decide, for each VARCHAR column, whether it can be cast to DOUBLE
+        without losing anything.
+
+        A column is cast only when *every* non-null, non-blank value in the
+        whole column is a number (plain, scientific or with thousands
+        separators) that DuckDB can cast, and none has a significant leading
+        zero. One "<5", "n/a" or "*" keeps the column as text: casting would
+        turn those markers into NULL, and "00123" into 123.0. (An earlier
+        version sampled 100 values and cast at 80% numeric.)
+
+        Returns one dict per column that was looked at seriously:
+        ``{"column", "action": "cast_to_double" | "kept_as_text", "reason"}``
+        plus ``"has_commas"`` for columns to cast. Ordinary text columns are
+        not listed.
         """
-        columns = conn.execute(f'DESCRIBE "{table_name}"').fetchall()
-        plain_re = re.compile(r"^-?\d+\.?\d*$")
-        comma_re = re.compile(r"^-?\d{1,3}(,\d{3})+(\.\d+)?$")
-        sci_re = re.compile(r"^-?\d+\.?\d*[eE][+-]?\d+$")
-        suspects: list[dict] = []
+        table = quote_identifier(table_name)
+        columns = conn.execute(f"DESCRIBE {table}").fetchall()
+        decisions: list[dict] = []
         for col in columns:
             col_name, col_type = col[0], str(col[1])
             if "VARCHAR" not in col_type.upper():
                 continue
-            sample = conn.execute(
-                f'SELECT DISTINCT "{col_name}" FROM "{table_name}" '
-                f'WHERE "{col_name}" IS NOT NULL LIMIT 100'
-            ).fetchall()
-            values = [str(r[0]).strip() for r in sample if r[0] is not None and str(r[0]).strip()]
-            if not values:
+            ident = quote_identifier(col_name)
+            values = f"(SELECT trim({ident}) AS v FROM {table} WHERE {ident} IS NOT NULL)"
+            nonblank, plain, comma, leading_zero, uncastable = conn.execute(
+                f"""SELECT
+                        count(*) FILTER (WHERE v <> ''),
+                        count(*) FILTER (WHERE regexp_full_match(v, ?)),
+                        count(*) FILTER (WHERE regexp_full_match(v, ?)),
+                        count(*) FILTER (WHERE regexp_matches(v, ?)),
+                        count(*) FILTER (WHERE v <> ''
+                            AND TRY_CAST(replace(v, ',', '') AS DOUBLE) IS NULL)
+                    FROM {values}""",
+                [cls._PLAIN_NUMBER_RE, cls._COMMA_NUMBER_RE, cls._LEADING_ZERO_RE],
+            ).fetchone()
+            if not nonblank:
                 continue
-            plain_count = sum(1 for v in values if plain_re.match(v))
-            comma_count = sum(1 for v in values if comma_re.match(v))
-            sci_count = sum(1 for v in values if sci_re.match(v))
-            numeric_count = plain_count + comma_count + sci_count
-            if numeric_count / len(values) > 0.8:
-                suspects.append({
-                    "name": col_name,
-                    "has_commas": comma_count > 0,
-                    "has_sci": sci_count > 0,
+            numeric = plain + comma
+            all_numeric = numeric == nonblank and uncastable == 0
+
+            if all_numeric and leading_zero == 0:
+                reason = f"all {nonblank:,} non-blank values are numeric"
+                if comma:
+                    reason += " (thousands separators removed)"
+                decisions.append({
+                    "column": col_name,
+                    "action": "cast_to_double",
+                    "reason": reason,
+                    "has_commas": comma > 0,
                 })
-        return suspects
+                continue
+
+            if all_numeric:
+                # Numeric-looking, but with leading zeros.
+                examples = conn.execute(
+                    f"SELECT DISTINCT v FROM {values} WHERE regexp_matches(v, ?) LIMIT 3",
+                    [cls._LEADING_ZERO_RE],
+                ).fetchall()
+                reason = (
+                    f"{leading_zero:,} of {nonblank:,} values have leading zeros "
+                    f"(e.g. {_examples(examples)}); kept as text to preserve them"
+                )
+            elif numeric / nonblank > cls._MOSTLY_NUMERIC:
+                examples = conn.execute(
+                    f"""SELECT DISTINCT v FROM {values}
+                        WHERE v <> '' AND NOT regexp_full_match(v, ?)
+                          AND NOT regexp_full_match(v, ?) LIMIT 3""",
+                    [cls._PLAIN_NUMBER_RE, cls._COMMA_NUMBER_RE],
+                ).fetchall()
+                bad = nonblank - numeric
+                reason = (
+                    f"{bad:,} of {nonblank:,} values are not numeric "
+                    f"(e.g. {_examples(examples)}); kept as text so they are not lost. "
+                    f"Use TRY_CAST(col AS DOUBLE) in queries"
+                )
+            else:
+                continue
+            decisions.append({"column": col_name, "action": "kept_as_text", "reason": reason})
+        return decisions
 
     def store_resource(
         self,
@@ -371,9 +433,15 @@ class CacheManager:
         table_name: str,
         df: pd.DataFrame,
         source_url: str,
-    ):
+    ) -> list[dict[str, str]]:
         """Upsert: drops the previous table for this resource_id (if any)
-        before creating the new one, so re-downloads are safe."""
+        before creating the new one, so re-downloads are safe.
+
+        Text columns that are entirely numeric are cast to DOUBLE (see
+        _detect_numeric_varchars). Returns the type decisions — which columns
+        were cast and which numeric-looking ones were left as text, each with
+        a reason — and records the same list in _cache_metadata.type_warnings.
+        """
         if len(df.columns) == 0:
             raise ValueError(
                 f"Cannot cache resource '{resource_id}': DataFrame has no columns"
@@ -399,21 +467,31 @@ class CacheManager:
                 # Create table from DataFrame
                 conn.execute(f'CREATE TABLE "{table_name}" AS SELECT * FROM df')
 
-                # Detect VARCHAR columns that look numeric and auto-cast to DOUBLE
-                numeric_varchars = self._detect_numeric_varchars(conn, table_name)
-                for col_info in numeric_varchars:
-                    c = col_info["name"].replace('"', '""')
-                    if col_info["has_commas"]:
-                        expr = f'TRY_CAST(REPLACE("{c}", \',\', \'\') AS DOUBLE)'
-                    else:
-                        expr = f'TRY_CAST("{c}" AS DOUBLE)'
-                    try:
-                        conn.execute(
-                            f'ALTER TABLE "{table_name}" ALTER "{c}" '
-                            f'TYPE DOUBLE USING {expr}'
-                        )
-                    except Exception:
-                        logger.debug("Failed to auto-cast column %s in %s", c, table_name, exc_info=True)
+                # Cast text columns that are numeric through and through.
+                type_notes: list[dict[str, str]] = []
+                for decision in self._detect_numeric_varchars(conn, table_name):
+                    note = {k: decision[k] for k in ("column", "action", "reason")}
+                    if decision["action"] == "cast_to_double":
+                        c = quote_identifier(decision["column"])
+                        value = f"trim({c})"
+                        if decision["has_commas"]:
+                            value = f"replace({value}, ',', '')"
+                        try:
+                            conn.execute(
+                                f"ALTER TABLE {quote_identifier(table_name)} ALTER {c} "
+                                f"TYPE DOUBLE USING TRY_CAST({value} AS DOUBLE)"
+                            )
+                        except Exception as exc:
+                            logger.debug(
+                                "Failed to auto-cast column %s in %s",
+                                decision["column"], table_name, exc_info=True,
+                            )
+                            note = {
+                                "column": decision["column"],
+                                "action": "kept_as_text",
+                                "reason": f"cast to DOUBLE failed: {exc}",
+                            }
+                    type_notes.append(note)
 
                 # Record metadata
                 now = datetime.now(timezone.utc)
@@ -426,14 +504,18 @@ class CacheManager:
                     """INSERT INTO _cache_metadata
                        (resource_id, dataset_id, table_name, downloaded_at, row_count, size_bytes, source_url, type_warnings)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    [resource_id, dataset_id, table_name, now, len(df), int(size), source_url, None],
+                    [
+                        resource_id, dataset_id, table_name, now, len(df), int(size),
+                        source_url, json.dumps(type_notes) if type_notes else None,
+                    ],
                 )
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+            return type_notes
 
-        self._with_retry(_do)
+        return self._with_retry(_do)
 
     def is_cached(self, resource_id: str) -> bool:
         with self._connect() as conn:

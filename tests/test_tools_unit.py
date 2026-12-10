@@ -468,11 +468,14 @@ class TestProfileDataAutoCast:
         assert "amount" in result
 
     @pytest.mark.asyncio
-    async def test_mixed_values_auto_cast_with_nulls(self, cache):
-        """Mixed numeric/non-numeric values: non-numeric become NULL after auto-cast."""
+    async def test_mixed_values_are_kept_as_text(self, cache):
+        """Mixed numeric/non-numeric values stay text so "N/A" is not turned into NULL.
+
+        (This test used to document the lossy behaviour: at 90% numeric the
+        column was cast and "N/A" silently became NULL.)
+        """
         from ontario_data.tools.quality import profile_data
 
-        # >80% numeric to pass detection threshold (9/10 = 90%)
         df = pd.DataFrame({
             "value": ["100", "200", "300", "400", "500", "600", "700", "800", "900", "N/A"],
             "name": ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"],
@@ -486,8 +489,13 @@ class TestProfileDataAutoCast:
         )
         ctx = make_mock_context(cache)
         result = await profile_data(resource_id="test-mixed", ctx=ctx)
-        # No type warnings — column was auto-cast
         assert "type_warnings" not in result
+        assert cache.execute_sql(
+            """SELECT count(*) FROM "ds_quality_mixed_test" WHERE "value" = 'N/A'"""
+        )[0][0] == 1
+        assert cache.execute_sql(
+            'SELECT count(*) FROM "ds_quality_mixed_test" WHERE "value" IS NULL'
+        )[0][0] == 0
 
 
 class TestNumericVarcharAutoCast:
@@ -542,3 +550,49 @@ class TestDownloadResourceAlreadyCached:
         result = await download_resource(resource_id="test-r1", ctx=ctx)
         assert "already_cached" in result
         assert "ds_test_data_test_r1" in result
+
+
+class TestDownloadResourceTypeConversions:
+    """B4: download_resource says what was cast and what was left as text."""
+
+    def _ckan(self, records):
+        ckan = AsyncMock()
+        ckan.resource_show.return_value = {
+            "id": "res-types", "package_id": "pkg-1", "format": "CSV",
+            "url": "https://example.com/d.csv", "datastore_active": True,
+        }
+        ckan.package_show.return_value = {"id": "pkg-1", "name": "cases", "update_frequency": "monthly"}
+        ckan.datastore_search_all.return_value = {
+            "records": records, "fields": [], "total": len(records),
+        }
+        return ckan
+
+    @pytest.mark.asyncio
+    async def test_reports_cast_and_kept_columns(self, cache):
+        from ontario_data.tools.retrieval import download_resource
+
+        records = [{"_id": i, "year": "2020", "cases": str(i * 10), "unit": "0012"} for i in range(1, 10)]
+        records.append({"_id": 10, "year": "2021", "cases": "<5", "unit": "0013"})
+        ctx = make_mock_context(cache, self._ckan(records))
+
+        result = await download_resource(resource_id="ontario:res-types", ctx=ctx)
+
+        assert "**type_conversions**" in result
+        assert "| year | cast_to_double |" in result
+        assert "| cases | kept_as_text | 1 of 10 values are not numeric (e.g. '<5')" in result
+        assert "| unit | kept_as_text |" in result and "leading zeros" in result
+
+        # ...and again from the cache metadata on the already-cached path.
+        again = await download_resource(resource_id="ontario:res-types", ctx=ctx)
+        assert "already_cached" in again
+        assert "| cases | kept_as_text |" in again
+
+    @pytest.mark.asyncio
+    async def test_no_section_when_nothing_to_report(self, cache):
+        from ontario_data.tools.retrieval import download_resource
+
+        records = [{"_id": 1, "name": "a", "n": 1}, {"_id": 2, "name": "b", "n": 2}]
+        ctx = make_mock_context(cache, self._ckan(records))
+        result = await download_resource(resource_id="ontario:res-types", ctx=ctx)
+        assert "downloaded" in result
+        assert "type_conversions" not in result
