@@ -425,8 +425,8 @@ class TestEmptyDataFrame:
 class TestDatasetMetadata:
     def test_store_and_get_metadata(self, cache):
         meta = {"id": "ds1", "title": "Test", "organization": {"name": "health"}}
-        cache.store_dataset_metadata("ds1", meta)
-        result = cache.get_dataset_metadata("ds1")
+        cache.store_dataset_metadata("ds1", meta, portal="ontario")
+        result = cache.get_dataset_metadata("ds1", portal="ontario")
         assert result["title"] == "Test"
 
 

@@ -166,7 +166,7 @@ tokyo = timezone(timedelta(hours=9))
 cache.update_expires_at("r1", datetime(2030, 1, 1, 9, 0, tzinfo=tokyo))
 out["converted"] = str(cache.get_resource_meta("r1")["expires_at"])
 
-cache.store_dataset_metadata("ds1", {"id": "ds1"})
+cache.store_dataset_metadata("ds1", {"id": "ds1"}, portal="ontario")
 cached_at = cache.execute_sql("SELECT cached_at FROM _dataset_metadata")[0][0]
 out["metadata_age_s"] = (
     datetime.now(timezone.utc) - cached_at.replace(tzinfo=timezone.utc)

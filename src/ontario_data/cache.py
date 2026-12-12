@@ -385,11 +385,26 @@ class CacheManager:
             # Migration: add type_warnings column if missing
             with suppress(duckdb.CatalogException):  # column already exists
                 conn.execute("ALTER TABLE _cache_metadata ADD COLUMN type_warnings JSON")
+            # Dataset metadata is keyed by portal as well as ID: two portals can
+            # use the same dataset slug. Caches made before the portal column
+            # existed are dropped rather than migrated; entries only live for
+            # a day (DATASET_METADATA_MAX_AGE) and are re-fetched on demand.
+            old_columns = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_name = '_dataset_metadata'"
+                ).fetchall()
+            }
+            if old_columns and "portal" not in old_columns:
+                conn.execute("DROP TABLE _dataset_metadata")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS _dataset_metadata (
-                    dataset_id VARCHAR PRIMARY KEY,
+                    portal VARCHAR NOT NULL,
+                    dataset_id VARCHAR NOT NULL,
                     metadata JSON,
-                    cached_at TIMESTAMP
+                    cached_at TIMESTAMP,
+                    PRIMARY KEY (portal, dataset_id)
                 )
             """)
             # httpfs is intentionally excluded: it enables reading arbitrary
@@ -848,32 +863,46 @@ class CacheManager:
 
         self._with_retry(_do)
 
-    def store_dataset_metadata(self, dataset_id: str, metadata: dict[str, Any]):
+    def store_dataset_metadata(self, dataset_id: str, metadata: dict[str, Any], *, portal: str):
+        """Cache a dataset's metadata under (portal, dataset_id)."""
         def _do(conn):
             now = utc_timestamp()
             conn.execute(
-                """INSERT OR REPLACE INTO _dataset_metadata (dataset_id, metadata, cached_at)
-                   VALUES (?, ?, ?)""",
-                [dataset_id, json.dumps(metadata), now],
+                """INSERT OR REPLACE INTO _dataset_metadata (portal, dataset_id, metadata, cached_at)
+                   VALUES (?, ?, ?, ?)""",
+                [portal, dataset_id, json.dumps(metadata), now],
             )
 
         self._with_retry(_do)
 
     def get_dataset_metadata(
-        self, dataset_id: str, max_age: timedelta | None = None,
+        self, dataset_id: str, max_age: timedelta | None = None, *, portal: str | None,
     ) -> dict[str, Any] | None:
         """Cached metadata for a dataset, or None.
+
+        *portal* picks the portal's entry. With ``portal=None`` (a bare ID
+        whose portal is not known yet) an entry is returned only when exactly
+        one portal has that ID cached, so another portal's dataset with the
+        same slug is never served in its place.
 
         With *max_age*, an entry cached longer ago than that (or with no
         cached_at at all) counts as missing, so the caller fetches it again.
         """
         with self._connect() as conn:
-            result = conn.execute(
-                "SELECT metadata, cached_at FROM _dataset_metadata WHERE dataset_id = ?", [dataset_id]
-            ).fetchone()
-        if not result:
+            if portal is None:
+                rows = conn.execute(
+                    "SELECT metadata, cached_at FROM _dataset_metadata WHERE dataset_id = ? LIMIT 2",
+                    [dataset_id],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT metadata, cached_at FROM _dataset_metadata "
+                    "WHERE portal = ? AND dataset_id = ?",
+                    [portal, dataset_id],
+                ).fetchall()
+        if len(rows) != 1:
             return None
-        metadata, cached_at = result
+        metadata, cached_at = rows[0]
         # cached_at is naive UTC (see utc_timestamp).
         if max_age is not None and (cached_at is None or utc_timestamp() - cached_at > max_age):
             return None

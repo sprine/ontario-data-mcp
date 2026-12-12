@@ -40,16 +40,18 @@ async def dataset_metadata(dataset_id: str, ctx: Context) -> str:
     otherwise fetched from the portal again and re-cached.
     """
     cache = get_cache(ctx)
-    _, bare_id = parse_portal_id(dataset_id, set(PORTALS.keys()))
-    meta = await asyncio.to_thread(cache.get_dataset_metadata, bare_id, DATASET_METADATA_MAX_AGE)
+    portal, bare_id = parse_portal_id(dataset_id, set(PORTALS.keys()))
+    meta = await asyncio.to_thread(
+        cache.get_dataset_metadata, bare_id, DATASET_METADATA_MAX_AGE, portal=portal,
+    )
     if not meta:
-        _, _, meta = await resolve_dataset(ctx, dataset_id)
+        portal, _, meta = await resolve_dataset(ctx, dataset_id)
         canonical_id = meta.get("id", bare_id)
-        await asyncio.to_thread(cache.store_dataset_metadata, canonical_id, meta)
+        await asyncio.to_thread(cache.store_dataset_metadata, canonical_id, meta, portal=portal)
         # Also store under the bare_id if it differs (e.g. slug vs UUID)
         # so future lookups by slug hit the cache
         if bare_id != canonical_id:
-            await asyncio.to_thread(cache.store_dataset_metadata, bare_id, meta)
+            await asyncio.to_thread(cache.store_dataset_metadata, bare_id, meta, portal=portal)
     return json.dumps(meta, indent=2, default=str)
 
 

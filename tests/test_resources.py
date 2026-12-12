@@ -112,30 +112,30 @@ class TestDatasetMetadataFreshness:
     async def test_get_dataset_info_overwrites_the_cached_copy(self, cache):
         from ontario_data.tools.metadata import get_dataset_info
 
-        cache.store_dataset_metadata("ds-1", dict(self.V1))
+        cache.store_dataset_metadata("ds-1", dict(self.V1), portal="ontario")
         ctx, _ = _ctx_with_portal_dataset(cache, dict(self.V2))
 
         await get_dataset_info(dataset_id="ontario:ds-1", ctx=ctx)
 
-        assert cache.get_dataset_metadata("ds-1")["title"] == "New title"
+        assert cache.get_dataset_metadata("ds-1", portal="ontario")["title"] == "New title"
 
     async def test_get_dataset_info_resets_the_age(self, cache):
         from datetime import timedelta
 
         from ontario_data.tools.metadata import get_dataset_info
 
-        cache.store_dataset_metadata("ds-1", dict(self.V1))
+        cache.store_dataset_metadata("ds-1", dict(self.V1), portal="ontario")
         _backdate(cache, "ds-1", hours=100)
         ctx, _ = _ctx_with_portal_dataset(cache, dict(self.V2))
 
         await get_dataset_info(dataset_id="ontario:ds-1", ctx=ctx)
 
-        assert cache.get_dataset_metadata("ds-1", max_age=timedelta(hours=1))["title"] == "New title"
+        assert cache.get_dataset_metadata("ds-1", max_age=timedelta(hours=1), portal="ontario")["title"] == "New title"
 
     async def test_resource_serves_a_recent_copy_without_fetching(self, cache):
         from ontario_data.resources import dataset_metadata
 
-        cache.store_dataset_metadata("ds-1", dict(self.V1))
+        cache.store_dataset_metadata("ds-1", dict(self.V1), portal="ontario")
         _backdate(cache, "ds-1", hours=23)
         ctx, ckan = _ctx_with_portal_dataset(cache, dict(self.V2))
 
@@ -147,7 +147,7 @@ class TestDatasetMetadataFreshness:
     async def test_resource_refetches_a_copy_older_than_24_hours(self, cache):
         from ontario_data.resources import dataset_metadata
 
-        cache.store_dataset_metadata("ds-1", dict(self.V1))
+        cache.store_dataset_metadata("ds-1", dict(self.V1), portal="ontario")
         _backdate(cache, "ds-1", hours=25)
         ctx, ckan = _ctx_with_portal_dataset(cache, dict(self.V2))
 
@@ -156,16 +156,68 @@ class TestDatasetMetadataFreshness:
         assert out["title"] == "New title"
         ckan.package_show.assert_awaited_once()
         # ... and the fresh copy replaces the old one.
-        assert cache.get_dataset_metadata("ds-1")["title"] == "New title"
+        assert cache.get_dataset_metadata("ds-1", portal="ontario")["title"] == "New title"
 
     def test_max_age_boundaries(self, cache):
         from datetime import timedelta
 
-        cache.store_dataset_metadata("ds-1", dict(self.V1))
-        assert cache.get_dataset_metadata("ds-1", max_age=timedelta(hours=24)) == dict(self.V1)
+        cache.store_dataset_metadata("ds-1", dict(self.V1), portal="ontario")
+        assert cache.get_dataset_metadata("ds-1", max_age=timedelta(hours=24), portal="ontario") == dict(self.V1)
         _backdate(cache, "ds-1", hours=48)
-        assert cache.get_dataset_metadata("ds-1", max_age=timedelta(hours=24)) is None
-        assert cache.get_dataset_metadata("ds-1") == dict(self.V1)  # no max_age: age ignored
+        assert cache.get_dataset_metadata("ds-1", max_age=timedelta(hours=24), portal="ontario") is None
+        assert cache.get_dataset_metadata("ds-1", portal="ontario") == dict(self.V1)  # no max_age: age ignored
         cache.execute_sql("UPDATE _dataset_metadata SET cached_at = NULL")
-        assert cache.get_dataset_metadata("ds-1", max_age=timedelta(hours=24)) is None
-        assert cache.get_dataset_metadata("missing", max_age=timedelta(hours=24)) is None
+        assert cache.get_dataset_metadata("ds-1", max_age=timedelta(hours=24), portal="ontario") is None
+        assert cache.get_dataset_metadata("missing", max_age=timedelta(hours=24), portal="ontario") is None
+
+
+class TestDatasetMetadataKeyedByPortal:
+    """Two portals can use the same dataset slug; neither may be served the other's metadata."""
+
+    TORONTO = MappingProxyType({"id": "uuid-t", "name": "budget", "title": "Toronto budget", "resources": []})
+    OTTAWA = MappingProxyType({"id": "uuid-o", "name": "budget", "title": "Ottawa budget", "resources": []})
+
+    async def test_same_slug_on_two_portals_stays_separate(self, cache):
+        from ontario_data.resources import dataset_metadata
+
+        toronto, ottawa = AsyncMock(), AsyncMock()
+        toronto.package_show.return_value = dict(self.TORONTO)
+        ottawa.package_show.return_value = dict(self.OTTAWA)
+        ctx = make_ctx(cache)
+        ctx.lifespan_context["portal_clients"] = {"toronto": toronto, "ottawa": ottawa}
+
+        first = json.loads(await dataset_metadata("toronto:budget", ctx))
+        second = json.loads(await dataset_metadata("ottawa:budget", ctx))
+
+        assert first["title"] == "Toronto budget"
+        assert second["title"] == "Ottawa budget"
+        ottawa.package_show.assert_awaited_once()
+        assert cache.get_dataset_metadata("budget", portal="toronto")["title"] == "Toronto budget"
+        assert cache.get_dataset_metadata("budget", portal="ottawa")["title"] == "Ottawa budget"
+
+    def test_bare_lookup_is_served_only_when_one_portal_matches(self, cache):
+        cache.store_dataset_metadata("budget", dict(self.TORONTO), portal="toronto")
+        assert cache.get_dataset_metadata("budget", portal=None)["title"] == "Toronto budget"
+
+        cache.store_dataset_metadata("budget", dict(self.OTTAWA), portal="ottawa")
+        assert cache.get_dataset_metadata("budget", portal=None) is None
+
+    def test_cache_without_portal_column_is_rebuilt(self, tmp_path):
+        import duckdb
+
+        path = str(tmp_path / "old.duckdb")
+        with duckdb.connect(path) as conn:
+            conn.execute(
+                "CREATE TABLE _dataset_metadata (dataset_id VARCHAR PRIMARY KEY, metadata JSON, cached_at TIMESTAMP)"
+            )
+            conn.execute("INSERT INTO _dataset_metadata VALUES ('budget', '{\"title\": \"old\"}', now())")
+
+        cache = CacheManager(db_path=path)
+        cache.initialize()
+
+        assert cache.get_dataset_metadata("budget", portal=None) is None
+        cache.store_dataset_metadata("budget", dict(self.TORONTO), portal="toronto")
+        assert cache.get_dataset_metadata("budget", portal="toronto")["title"] == "Toronto budget"
+        # Initializing again keeps the rebuilt table and its rows.
+        cache.initialize()
+        assert cache.get_dataset_metadata("budget", portal="toronto")["title"] == "Toronto budget"

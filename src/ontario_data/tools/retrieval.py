@@ -292,6 +292,7 @@ async def download_resource(
         cache.store_dataset_metadata,
         dataset.get("id", ""),
         dataset,
+        portal=portal,
     )
 
     # Set staleness expiry based on update frequency

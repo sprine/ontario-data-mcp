@@ -94,7 +94,7 @@ async def get_dataset_info(
     _, cache = get_deps(ctx, portal)
     # Always overwrite: this is the freshest copy there is. Storing only when
     # absent left the first-ever fetch in the cache forever.
-    await asyncio.to_thread(cache.store_dataset_metadata, ds["id"], ds)
+    await asyncio.to_thread(cache.store_dataset_metadata, ds["id"], ds, portal=portal)
 
     resources = []
     for r in ds.get("resources", []):
