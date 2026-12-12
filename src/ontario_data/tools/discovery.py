@@ -30,12 +30,14 @@ import logging
 
 from fastmcp import Context
 
-from ontario_data.formatting import format_search_results, md_response
+from ontario_data.formatting import format_search_results, format_skipped_portals, md_response
 from ontario_data.server import READONLY, mcp
 from ontario_data.utils import (
-    get_lifespan_state,
+    FiltersNotSupportedError,
     fan_out,
     get_deps,
+    get_lifespan_state,
+    is_arcgis_portal,
     resolve_dataset,
 )
 
@@ -61,6 +63,9 @@ async def search_datasets(
     Use get_resource_schema to check column types before writing queries.
 
     Searches fan out to all portals by default. Narrow to one portal with the portal param.
+    The organization, resource_format and update_frequency filters only work on
+    CKAN portals (Ontario, Toronto); ArcGIS Hub portals are skipped, and listed
+    as skipped, when any of them is set.
 
     Args:
         query: Search terms (e.g. "covid cases", "housing prices", "school enrollment")
@@ -75,7 +80,12 @@ async def search_datasets(
     # Accept 'q' as an alias for 'query' — models sometimes guess the short name.
     query = query or q or ""
     if not query.strip():
-        return md_response("⚠️ Please provide a search query.", is_error=True)
+        return (
+            "Please provide a search query, e.g. "
+            'search_datasets(query="housing prices"). '
+            "Filters (organization, resource_format, update_frequency) narrow a query; "
+            "they do not replace it."
+        )
     configs = get_lifespan_state(ctx)["portal_configs"]
     filters = {}
     if organization:
@@ -86,6 +96,14 @@ async def search_datasets(
         filters["update_frequency"] = update_frequency
 
     async def _search_one(portal_key: str) -> dict:
+        if filters and is_arcgis_portal(ctx, portal_key):
+            # ArcGIS Hub search has no equivalent of these CKAN facets and
+            # would silently return unfiltered results next to the filtered
+            # CKAN ones. Report the portal as skipped instead.
+            raise FiltersNotSupportedError(
+                "filters not supported (organization, resource_format and "
+                "update_frequency only apply to CKAN portals)"
+            )
         ckan, _ = get_deps(ctx, portal_key)
         result = await ckan.package_search(
             query=query, filters=filters or None, sort=sort_by, rows=min(limit, 50),
@@ -93,7 +111,7 @@ async def search_datasets(
         datasets = []
         for ds in result["results"]:
             resources = ds.get("resources", [])
-            formats = sorted(set(r.get("format", "").upper() for r in resources if r.get("format")))
+            formats = sorted({r.get("format", "").upper() for r in resources if r.get("format")})
             datasets.append({
                 "id": f"{portal_key}:{ds['id']}",
                 "name": ds.get("name"),
@@ -118,7 +136,7 @@ async def search_datasets(
     results = []
     skipped = []
     for portal_key, result, error in raw:
-        if error:
+        if error is not None:
             skipped.append({"portal": portal_key, "portal_name": configs[portal_key].name, "reason": error})
         else:
             results.append(result)
@@ -131,6 +149,18 @@ async def search_datasets(
     )
 
 
+def _with_skipped(text: str, ctx: Context, raw: list[tuple]) -> str:
+    """Append a "Skipped <portal>: <reason>" line for every portal in a
+    fan_out result that failed, as search_datasets does."""
+    configs = get_lifespan_state(ctx)["portal_configs"]
+    skipped = [
+        {"portal": key, "portal_name": configs[key].name, "reason": error}
+        for key, _, error in raw
+        if error is not None
+    ]
+    return text + ("\n" + format_skipped_portals(skipped) if skipped else "")
+
+
 @mcp.tool(annotations=READONLY)
 async def list_organizations(
     include_counts: bool = True,
@@ -138,6 +168,8 @@ async def list_organizations(
     ctx: Context = None,
 ) -> str:
     """List government ministries and organizations with dataset counts across all portals.
+
+    Portals that could not be reached are named at the end as skipped.
 
     Args:
         include_counts: Include dataset counts per organization
@@ -162,9 +194,9 @@ async def list_organizations(
     raw = await fan_out(ctx, portal, _list_orgs)
     all_orgs = []
     for _, result, error in raw:
-        if result and not error:
-            all_orgs.extend(result)
-    return md_response(organizations=all_orgs)
+        if error is None:
+            all_orgs.extend(result or [])
+    return _with_skipped(md_response(organizations=all_orgs), ctx, raw)
 
 
 @mcp.tool(annotations=READONLY)
@@ -175,6 +207,8 @@ async def list_topics(
     ctx: Context = None,
 ) -> str:
     """List top tags/topics used across data portals, ranked by dataset count.
+
+    Portals that could not be reached are named at the end as skipped.
 
     Args:
         query: Optional filter to match tag names
@@ -192,8 +226,8 @@ async def list_topics(
     raw = await fan_out(ctx, portal, _list_tags)
     all_tags = []
     for _, result, error in raw:
-        if result and not error:
-            all_tags.extend(result)
+        if error is None:
+            all_tags.extend(result or [])
 
     # Sort by count descending so the most-used tags come first
     all_tags.sort(key=lambda t: t.get("count", 0), reverse=True)
@@ -201,7 +235,7 @@ async def list_topics(
     all_tags = all_tags[:limit]
 
     note = f"Showing top {len(all_tags)} of {total} tags" if total > limit else f"{total} tags"
-    return md_response(summary=note, topics=all_tags)
+    return _with_skipped(md_response(summary=note, topics=all_tags), ctx, raw)
 
 
 @mcp.tool(annotations=READONLY)
@@ -218,7 +252,7 @@ async def find_related_datasets(
         dataset_id: Prefixed dataset ID (e.g. "toronto:ttc-ridership") or bare ID
         limit: Max related datasets to return
     """
-    portal, bare_id, source = await resolve_dataset(ctx, dataset_id)
+    portal, _bare_id, source = await resolve_dataset(ctx, dataset_id)
     ckan, _ = get_deps(ctx, portal)
     tags = [t["name"] for t in source.get("tags", [])]
     org = source.get("organization", {}).get("name", "")

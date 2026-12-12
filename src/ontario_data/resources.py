@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import json
+from datetime import timedelta
 
+import duckdb
 from fastmcp import Context
 
+from ontario_data.cache import quote_identifier
 from ontario_data.portals import PORTALS
 from ontario_data.server import mcp
-from ontario_data.utils import get_lifespan_state, get_cache, get_deps, parse_portal_id, resolve_dataset
+from ontario_data.utils import get_cache, get_deps, get_lifespan_state, parse_portal_id, resolve_dataset
 
 
 @mcp.resource("ontario://cache/index")
 async def cache_index(ctx: Context) -> str:
     """List of all locally cached datasets with freshness info."""
     cache = get_cache(ctx)
-    cached = cache.list_cached()
-    stats = cache.get_stats()
+    cached = await asyncio.to_thread(cache.list_cached)
+    stats = await asyncio.to_thread(cache.get_stats)
     return json.dumps({
         "total_cached": stats["table_count"],
         "total_rows": stats["total_rows"],
@@ -23,20 +27,31 @@ async def cache_index(ctx: Context) -> str:
     }, indent=2)
 
 
+# Portals update metadata (resources, "last modified") without notice, so a
+# cached copy is only trusted for a day.
+DATASET_METADATA_MAX_AGE = timedelta(hours=24)
+
+
 @mcp.resource("ontario://dataset/{dataset_id}")
 async def dataset_metadata(dataset_id: str, ctx: Context) -> str:
-    """Full metadata for a specific dataset (supports prefixed IDs like toronto:abc)."""
+    """Full metadata for a specific dataset (supports prefixed IDs like toronto:abc).
+
+    Served from the local cache when the cached copy is under 24 hours old;
+    otherwise fetched from the portal again and re-cached.
+    """
     cache = get_cache(ctx)
-    _, bare_id = parse_portal_id(dataset_id, set(PORTALS.keys()))
-    meta = cache.get_dataset_metadata(bare_id)
+    portal, bare_id = parse_portal_id(dataset_id, set(PORTALS.keys()))
+    meta = await asyncio.to_thread(
+        cache.get_dataset_metadata, bare_id, DATASET_METADATA_MAX_AGE, portal=portal,
+    )
     if not meta:
-        _, _, meta = await resolve_dataset(ctx, dataset_id)
+        portal, _, meta = await resolve_dataset(ctx, dataset_id)
         canonical_id = meta.get("id", bare_id)
-        cache.store_dataset_metadata(canonical_id, meta)
+        await asyncio.to_thread(cache.store_dataset_metadata, canonical_id, meta, portal=portal)
         # Also store under the bare_id if it differs (e.g. slug vs UUID)
         # so future lookups by slug hit the cache
         if bare_id != canonical_id:
-            cache.store_dataset_metadata(bare_id, meta)
+            await asyncio.to_thread(cache.store_dataset_metadata, bare_id, meta, portal=portal)
     return json.dumps(meta, indent=2, default=str)
 
 
@@ -61,7 +76,7 @@ async def portal_stats(ctx: Context) -> str:
                     for o in top_orgs
                 ],
             })
-        except Exception:
+        except Exception:  # noqa: BLE001 - an unreachable portal is listed with an error, not fatal
             portals.append({
                 "portal": portal_key,
                 "name": config.name,
@@ -74,18 +89,29 @@ async def portal_stats(ctx: Context) -> str:
 async def schema_resource(table_name: str, ctx: Context) -> str:
     """Column schema, types, and sample values for a cached table."""
     cache = get_cache(ctx)
+    not_found = json.dumps({"error": f"Table '{table_name}' not found in cache."})
 
-    # Get column info
-    try:
-        columns = cache.execute_sql_dict(f'DESCRIBE "{table_name}"')
-    except Exception:
-        return json.dumps({"error": f"Table '{table_name}' not found in cache."})
+    # table_name comes straight from the URI and these statements run on the
+    # trusted (unsandboxed) connection, so only names the cache itself
+    # recorded are accepted, and they are still quoted properly.
+    def _read():
+        if not cache.is_cached_table(table_name):
+            return None
+        table = quote_identifier(table_name)
+        try:
+            columns = cache.execute_sql_dict(f"DESCRIBE {table}")
+        except duckdb.Error:
+            return None
+        try:
+            samples = cache.execute_sql_dict(f"SELECT * FROM {table} LIMIT 3")
+        except duckdb.Error:
+            samples = []
+        return columns, samples
 
-    # Get sample rows
-    try:
-        samples = cache.execute_sql_dict(f'SELECT * FROM "{table_name}" LIMIT 3')
-    except Exception:
-        samples = []
+    found = await asyncio.to_thread(_read)
+    if found is None:
+        return not_found
+    columns, samples = found
 
     fields = []
     for col in columns:
@@ -114,8 +140,10 @@ async def duckdb_sql_guide() -> str:
             "Use LAG/LEAD window functions for period comparisons",
             "Common Ontario columns: _id, date, year, region, municipality",
             "SUMMARIZE <table> gives quick statistics for all columns",
-            "Numeric columns are auto-cast to DOUBLE at download time",
-            "Values containing semicolons break query_cached — use LIKE patterns instead of exact matches",
+            (
+                "Text columns that are entirely numeric are cast to DOUBLE at download time; "
+                "columns with markers like '<5' or leading zeros stay text — use TRY_CAST on those"
+            ),
             "Use SUM(quantity_column) not COUNT(*) when rows represent aggregated counts",
             "Column names may vary across resources in the same dataset (e.g. TotalEV vs Total EV)",
         ],

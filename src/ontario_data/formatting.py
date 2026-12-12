@@ -34,7 +34,7 @@ def md_table(headers: list[str], rows: list[list[Any]]) -> str:
     header_line = "| " + " | ".join(headers) + " |"
     data_lines = ["| " + " | ".join(row) + " |" for row in str_rows]
 
-    return "\n".join([header_line, sep] + data_lines)
+    return "\n".join([header_line, sep, *data_lines])
 
 
 def md_response(**kwargs: Any) -> str:
@@ -121,6 +121,16 @@ def format_records(
     return "\n".join(parts)
 
 
+def format_skipped_portals(skipped: list[dict]) -> str:
+    """One "*Skipped <portal>:* <reason>" line per portal that could not be
+    queried, so a partial answer is never mistaken for a complete one.
+
+    Each entry has "portal_name" and "reason". Returns "" when nothing was
+    skipped.
+    """
+    return "\n".join(f"\n*Skipped {skip['portal_name']}:* {skip['reason']}" for skip in skipped)
+
+
 def format_search_results(
     query: str,
     portals_searched: int,
@@ -133,9 +143,13 @@ def format_search_results(
     portal_count = len(results)
 
     if total_available > total_returned:
-        header = f'Found **{total_returned}** datasets for "{query}" ({total_available} available across {portal_count} portals)'
+        header = (
+            f'Found **{total_returned}** datasets for "{query}" '
+            f"({total_available} available across {portal_count} portals)"
+        )
     else:
-        header = f'Found **{total_returned}** datasets across {portal_count} portal{"s" if portal_count != 1 else ""} for "{query}"'
+        plural = "s" if portal_count != 1 else ""
+        header = f'Found **{total_returned}** datasets across {portal_count} portal{plural} for "{query}"'
     parts = [header]
 
     for portal_result in results:
@@ -151,8 +165,8 @@ def format_search_results(
                 line += f" — {org}"
             parts.append(line)
 
-    for skip in skipped:
-        parts.append(f"\n*Skipped {skip['portal_name']}:* {skip['reason']}")
+    if skipped:
+        parts.append(format_skipped_portals(skipped))
 
     if not results and not skipped:
         parts.append("\nNo results found.")

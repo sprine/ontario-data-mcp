@@ -27,21 +27,23 @@ than hoping the model writes the right incantation every time.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
 from fastmcp import Context
 
-logger = logging.getLogger("ontario_data.quality")
-
-from ontario_data.server import READONLY, mcp
-from ontario_data.staleness import FREQUENCY_DAYS
+from ontario_data.cache import quote_identifier
 from ontario_data.formatting import md_response
+from ontario_data.server import READONLY, mcp
+from ontario_data.staleness import expected_update_days, parse_timestamp
 from ontario_data.utils import (
     get_cache,
     require_cached,
     resolve_dataset,
 )
+
+logger = logging.getLogger("ontario_data.quality")
 
 
 @mcp.tool(annotations=READONLY)
@@ -54,20 +56,18 @@ async def check_freshness(
     Args:
         dataset_id: Prefixed dataset ID (e.g. "toronto:ttc-ridership") or bare ID
     """
-    portal, bare_id, ds = await resolve_dataset(ctx, dataset_id)
+    _portal, _bare_id, ds = await resolve_dataset(ctx, dataset_id)
 
     last_modified = ds.get("metadata_modified", "")
     frequency = ds.get("update_frequency", "unknown")
     current_as_of = ds.get("current_as_of", "")
 
-    try:
-        modified_dt = datetime.fromisoformat(last_modified.replace("Z", "+00:00"))
-        now = datetime.now(timezone.utc)
-        days_since_update = (now - modified_dt).days
-    except (ValueError, AttributeError):
-        days_since_update = None
+    # CKAN's metadata_modified has no UTC offset ("2024-01-15T10:30:00.123456");
+    # parse_timestamp reads such naive values as UTC.
+    modified_dt = parse_timestamp(last_modified)
+    days_since_update = (datetime.now(timezone.utc) - modified_dt).days if modified_dt is not None else None
 
-    expected = FREQUENCY_DAYS.get(frequency)
+    expected = expected_update_days(frequency)
     is_stale = days_since_update > expected if (days_since_update is not None and expected) else None
 
     resource_freshness = []
@@ -104,24 +104,31 @@ async def profile_data(
         resource_id: Resource ID (must be cached)
     """
     cache = get_cache(ctx)
-    table_name = require_cached(cache, resource_id)
+    def _profile():
+        table_name = require_cached(cache, resource_id)
 
-    # Use DuckDB's SUMMARIZE command — one query for all column stats
-    summary = cache.execute_sql_dict(f'SUMMARIZE SELECT * FROM "{table_name}"')
+        table = quote_identifier(table_name)
 
-    # Get row count
-    row_count = cache.execute_sql(f'SELECT COUNT(*) FROM "{table_name}"')[0][0]
+        # Use DuckDB's SUMMARIZE command — one query for all column stats
+        summary = cache.execute_sql_dict(f"SUMMARIZE SELECT * FROM {table}")
 
-    # Duplicate row check
-    columns = cache.execute_sql(f'DESCRIBE "{table_name}"')
-    col_names = ", ".join(f'"{col[0]}"' for col in columns)
-    dup_result = cache.execute_sql(
-        f'SELECT count(*) FROM ('
-        f'SELECT {col_names}, count(*) OVER (PARTITION BY {col_names}) as _cnt '
-        f'FROM "{table_name}"'
-        f') WHERE _cnt > 1'
-    )
-    duplicate_rows = dup_result[0][0] if dup_result else 0
+        # Get row count
+        row_count = cache.execute_sql(f"SELECT COUNT(*) FROM {table}")[0][0]
+
+        # Duplicate row check
+        columns = cache.execute_sql(f"DESCRIBE {table}")
+        col_names = ", ".join(quote_identifier(col[0]) for col in columns)
+        dup_result = cache.execute_sql(
+            f"SELECT count(*) FROM ("
+            f"SELECT count(*) OVER (PARTITION BY {col_names}) as _cnt "
+            f"FROM {table}"
+            f") WHERE _cnt > 1"
+        )
+        duplicate_rows = dup_result[0][0] if dup_result else 0
+        return table_name, summary, row_count, duplicate_rows
+
+    # SUMMARIZE and the duplicate scan read the whole table; run them off the event loop.
+    table_name, summary, row_count, duplicate_rows = await asyncio.to_thread(_profile)
 
     return md_response(
         resource_id=resource_id,

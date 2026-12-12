@@ -82,7 +82,7 @@ To auto-approve all tool calls (no confirmation prompts), add to your Claude Cod
 }
 ```
 
-Tools are annotated as read-only or destructive per the MCP spec. Download tools populate the local cache but are read-only (no remote mutations). Destructive tools (`cache_manage`, `refresh_cache`) only modify local cached data.
+Tools are annotated as read-only or destructive per the MCP spec. The download tools (`download_resource`, `load_geodata`) are annotated read-only even though they write to the local DuckDB cache: they change nothing on the portals, `download_resource` never replaces a table that is already cached, and the cache belongs to this server alone. This is deliberate, so clients that auto-approve read-only tools don't ask before every download. `load_geodata(force_refresh=True)` does replace its own cached `geo_` table. Destructive tools (`cache_manage`, `refresh_cache`) only modify local cached data.
 
 <details>
   <summary>With VS Code</summary>
@@ -140,7 +140,7 @@ All searches fan out to every portal by default — no need to select a portal. 
 
 | Tool | Description |
 |------|-------------|
-| `search_datasets` | Search for datasets across all portals (or narrow with `portal=`) |
+| `search_datasets` | Search for datasets across all portals (or narrow with `portal=`). The `organization`, `resource_format` and `update_frequency` filters apply to CKAN portals only; ArcGIS Hub portals are reported as skipped when one is set |
 | `list_portals` | List all available portals with platform type |
 | `list_organizations` | List government ministries with dataset counts |
 | `list_topics` | List all tags/topics in the catalogue |
@@ -200,9 +200,9 @@ All searches fan out to every portal by default — no need to select a portal. 
 
 | Tool | Description |
 |------|-------------|
-| `load_geodata` | Cache a geospatial resource (SHP, KML, GeoJSON) into DuckDB |
+| `load_geodata` | Cache a geospatial resource (SHP, KML, GeoJSON) into DuckDB, reprojected to longitude/latitude (EPSG:4326) |
 | `spatial_query` | Run spatial queries against cached geospatial data |
-| `list_geo_datasets` | Find datasets containing geospatial resources |
+| `list_geo_datasets` | Find datasets containing geospatial resources (CKAN portals only) |
 
 </details>
 
@@ -233,6 +233,7 @@ Context-aware guided workflow prompts:
 | `ONTARIO_DATA_CACHE_DIR` | `~/.cache/ontario-data` | DuckDB storage + log file location |
 | `ONTARIO_DATA_TIMEOUT` | `30` | HTTP timeout in seconds |
 | `ONTARIO_DATA_RATE_LIMIT` | `10` | Max CKAN requests per second |
+| `ONTARIO_DATA_ALLOW_PRIVATE_HOSTS` | unset | Set to `1` to allow downloads from localhost and private-network addresses (refused by default) |
 
 ## Development
 

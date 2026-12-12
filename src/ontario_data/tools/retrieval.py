@@ -21,14 +21,19 @@ statement so the model can query immediately without a cache_info call.
 
 Why separate cache tools instead of one "cache" tool with a mode parameter?
 
-- ``download_resource`` — READONLY (annotated as such per MCP spec). Populates
-  the cache but makes no remote mutations. Cannot be merged with destructive ops.
+- ``download_resource`` — annotated READONLY although it writes the local
+  cache. Deliberate: it makes no remote mutations, never replaces a table that
+  is already cached, and the cache is this server's own, so clients that
+  auto-approve read-only tools can download without a prompt each time.
+  Cannot be merged with destructive ops.
 - ``cache_info`` — zero-argument listing of what's cached. Different access
   pattern from ``cache_manage`` (which requires action + optional resource_id).
 - ``cache_manage`` — DESTRUCTIVE (annotated). Kept separate from READONLY tools
   so MCP clients that auto-approve read-only tools don't accidentally clear data.
 - ``refresh_cache`` — DESTRUCTIVE. Re-download operation that overwrites cached
   data. Separate from cache_manage to make intent explicit (refresh ≠ delete).
+  Tables loaded by load_geodata (``geo_`` prefix) are refreshed through the
+  geospatial loader, see download_for_table.
 """
 from __future__ import annotations
 
@@ -42,15 +47,16 @@ import httpx
 import pandas as pd
 from fastmcp import Context
 
+from ontario_data.cache import quote_identifier
 from ontario_data.ckan_client import CKANClient
+from ontario_data.formatting import md_response
 from ontario_data.server import DESTRUCTIVE, READONLY, mcp
 from ontario_data.staleness import compute_expires_at, get_staleness_info
-from ontario_data.formatting import md_response
 from ontario_data.utils import (
     fetch_bounded,
-    get_lifespan_state,
     get_cache,
     get_deps,
+    get_lifespan_state,
     infer_portal_from_table,
     is_arcgis_portal,
     make_table_name,
@@ -67,6 +73,71 @@ def _read_csv_bytes(content: bytes) -> pd.DataFrame:
         return pd.read_csv(io.BytesIO(content), encoding="utf-8")
     except UnicodeDecodeError:
         return pd.read_csv(io.BytesIO(content), encoding="latin-1")
+
+
+def _read_first_excel_sheet(content: bytes) -> pd.DataFrame:
+    """Read the first sheet of a workbook into a DataFrame.
+
+    One resource maps to one cached table, so only the first sheet is loaded.
+    The names of any other sheets travel with the frame (see
+    skipped_sheets_fields) so the response can say what was left out instead
+    of dropping it silently.
+    """
+    with pd.ExcelFile(io.BytesIO(content)) as book:
+        names = list(book.sheet_names)
+        df = book.parse(names[0]) if names else pd.DataFrame()
+    if len(names) > 1:
+        df.attrs["excel_sheets"] = {"loaded": str(names[0]), "skipped": [str(n) for n in names[1:]]}
+    return df
+
+
+def skipped_sheets_fields(df: pd.DataFrame) -> dict[str, Any]:
+    """md_response fields naming the workbook sheets that were not loaded.
+
+    Empty unless the download was a workbook with more than one sheet.
+    """
+    info = df.attrs.get("excel_sheets")
+    if not info:
+        return {}
+    return {
+        "excel_sheets": {
+            "loaded": info["loaded"],
+            "not_loaded": info["skipped"],
+            "note": (
+                "Only the first sheet of this workbook was loaded. If the data "
+                "you need is on another sheet, it is not in this table."
+            ),
+        }
+    }
+
+
+_TABULAR_FORMATS = frozenset({"CSV", "TXT", "XLS", "XLSX", "JSON", "GEOJSON"})
+
+
+def _parse_tabular_bytes(content: bytes, fmt: str) -> pd.DataFrame:
+    """Parse a downloaded file (one of _TABULAR_FORMATS) into a DataFrame."""
+    if fmt in ("CSV", "TXT"):
+        return _read_csv_bytes(content)
+    if fmt in ("XLS", "XLSX"):
+        return _read_first_excel_sheet(content)
+    if fmt == "JSON":
+        return pd.read_json(io.BytesIO(content))
+    if fmt == "GEOJSON":
+        import geopandas as gpd
+        gdf = gpd.read_file(io.BytesIO(content))
+        df = pd.DataFrame(gdf)
+        if "geometry" in df.columns:
+            df["geometry_wkt"] = gdf["geometry"].apply(lambda g: g.wkt if g else None)
+            df = df.drop(columns=["geometry"])
+        return df
+    raise ValueError(f"Unsupported format for tabular import: {fmt}")
+
+
+def _records_to_frame(records: list[dict[str, Any]]) -> pd.DataFrame:
+    """Datastore records as a DataFrame, without CKAN's internal `_id`-style columns."""
+    df = pd.DataFrame(records)
+    internal_cols = [c for c in df.columns if c.startswith("_")]
+    return df.drop(columns=internal_cols, errors="ignore")
 
 
 async def _download_resource_data(
@@ -86,9 +157,11 @@ async def _download_resource_data(
     # Try datastore first (structured data)
     if resource.get("datastore_active"):
         result = await ckan.datastore_search_all(resource_id)
-        df = pd.DataFrame(result["records"])
-        internal_cols = [c for c in df.columns if c.startswith("_")]
-        df = df.drop(columns=internal_cols, errors="ignore")
+        df = await asyncio.to_thread(_records_to_frame, result["records"])
+        if result.get("truncated"):
+            # Travels with the frame so every caller (tool, CLI, refresh) can
+            # report it; see truncation_warning().
+            df.attrs["truncated"] = {"rows": len(df), "total": result.get("total")}
         return df, resource, dataset
 
     if not url:
@@ -97,23 +170,27 @@ async def _download_resource_data(
     # Download file directly using shared client with extended timeout
     content = await fetch_bounded(http_client, url)
 
-    if fmt in ("CSV", "TXT"):
-        df = _read_csv_bytes(content)
-    elif fmt in ("XLS", "XLSX"):
-        df = pd.read_excel(io.BytesIO(content))
-    elif fmt == "JSON":
-        df = pd.read_json(io.BytesIO(content))
-    elif fmt == "GEOJSON":
-        import geopandas as gpd
-        gdf = gpd.read_file(io.BytesIO(content))
-        df = pd.DataFrame(gdf)
-        if "geometry" in df.columns:
-            df["geometry_wkt"] = gdf["geometry"].apply(lambda g: g.wkt if g else None)
-            df = df.drop(columns=["geometry"])
-    else:
+    if fmt not in _TABULAR_FORMATS:
         raise ValueError(f"Unsupported format for tabular import: {fmt}. URL: {url}")
 
+    # Parsing a large file takes seconds; do it off the event loop.
+    df = await asyncio.to_thread(_parse_tabular_bytes, content, fmt)
     return df, resource, dataset
+
+
+def truncation_warning(df: pd.DataFrame) -> str | None:
+    """Message for a download that did not get every row, else None."""
+    info = df.attrs.get("truncated")
+    if not info:
+        return None
+    total = info.get("total")
+    of_total = f" of {total:,}" if isinstance(total, int) and total > info["rows"] else ""
+    return (
+        f"TRUNCATED DOWNLOAD: only {info['rows']:,}{of_total} rows were retrieved "
+        f"from the portal's datastore (row cap {CKANClient.MAX_RECORDS:,}). "
+        f"This table is incomplete: counts, sums and 'not found' results from it "
+        f"are unreliable. Use query_resource or sql_query for exact answers."
+    )
 
 
 async def _download_arcgis_resource_data(
@@ -126,7 +203,7 @@ async def _download_arcgis_resource_data(
 
     csv_url = await client.get_download_url(resource_id, fmt="csv")
     if csv_url:
-        df = _read_csv_bytes(await fetch_bounded(http_client, csv_url))
+        df = await asyncio.to_thread(_read_csv_bytes, await fetch_bounded(http_client, csv_url))
         resource_meta = {
             "id": resource_id,
             "package_id": resource_id,
@@ -142,6 +219,41 @@ async def _download_arcgis_resource_data(
     )
 
 
+def _type_conversion_fields(type_notes: list[dict] | None) -> dict[str, Any]:
+    """md_response fields describing store_resource's type decisions.
+
+    Empty when there is nothing to report, so the common case adds no noise.
+    """
+    if not type_notes:
+        return {}
+    return {"type_conversions": type_notes}
+
+
+async def download_for_table(
+    client,
+    resource_id: str,
+    table_name: str,
+    http_client: httpx.AsyncClient,
+    *,
+    arcgis: bool,
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
+    """Re-fetch the data behind an existing cache table, the way it was
+    first loaded.
+
+    ``geo_`` tables come from load_geodata and must be rebuilt by the
+    geospatial loader (WKT, geometry_type and crs columns; SHP/KML support);
+    the tabular downloader cannot read those formats. Used by refresh_cache
+    and the ``cache refresh`` CLI command.
+    """
+    if table_name.startswith("geo_"):
+        from ontario_data.tools.geospatial import download_geo_resource_data
+
+        return await download_geo_resource_data(client, resource_id, http_client)
+    if arcgis:
+        return await _download_arcgis_resource_data(client, resource_id, http_client)
+    return await _download_resource_data(client, resource_id, http_client)
+
+
 @mcp.tool(annotations=READONLY)
 async def download_resource(
     resource_id: str,
@@ -149,9 +261,15 @@ async def download_resource(
 ) -> str:
     """Download a dataset resource and cache it locally in DuckDB for fast querying.
 
-    Supports CSV, XLSX, JSON, and datastore-active resources.
+    Supports CSV, XLSX, JSON, and datastore-active resources. Only the first
+    sheet of an Excel workbook is loaded; the response names any other sheets
+    under excel_sheets.
     If already cached, returns staleness info so you can decide whether to refresh.
-    Numeric columns stored as text are automatically cast to DOUBLE.
+    Writes only to the local cache; nothing changes on the portal.
+    Text columns whose values are all numeric are cast to DOUBLE. A column that
+    also holds markers such as "<5" or "n/a", or codes with leading zeros, stays
+    text so nothing is lost; the response lists every such decision under
+    type_conversions.
 
     Workflow: search_datasets → get_dataset_info → download_resource → query_cached.
 
@@ -163,17 +281,25 @@ async def download_resource(
 
     cache = get_cache(ctx)
 
-    if cache.is_cached(bare_id):
-        table_name = cache.get_table_name(bare_id)
-        meta = cache.get_resource_meta(bare_id)
-        staleness = get_staleness_info(cache, bare_id)
+    def _cached_entry():
+        if not cache.is_cached(bare_id):
+            return None
+        return cache.get_table_name(bare_id), cache.get_resource_meta(bare_id), get_staleness_info(cache, bare_id)
+
+    entry = await asyncio.to_thread(_cached_entry)
+    if entry:
+        table_name, meta, staleness = entry
         return md_response(
             status="already_cached",
             table_name=table_name,
             row_count=meta["row_count"],
             downloaded_at=str(meta["downloaded_at"]),
             staleness=staleness,
-            hint=f'Ready to query: SELECT * FROM "{table_name}" LIMIT 10. Use refresh_cache(resource_id=...) to re-download.',
+            hint=(
+                f"Ready to query: SELECT * FROM {quote_identifier(table_name)} LIMIT 10. "
+                "Use refresh_cache(resource_id=...) to re-download."
+            ),
+            **_type_conversion_fields(meta.get("type_warnings")),
         )
 
     if not portal:
@@ -192,7 +318,7 @@ async def download_resource(
     await ctx.report_progress(70, 100, "Storing in DuckDB...")
 
     table_name = make_table_name(dataset.get("name", ""), bare_id, portal=portal)
-    await asyncio.to_thread(
+    type_notes = await asyncio.to_thread(
         cache.store_resource,
         resource_id=bare_id,
         dataset_id=dataset.get("id", ""),
@@ -204,6 +330,7 @@ async def download_resource(
         cache.store_dataset_metadata,
         dataset.get("id", ""),
         dataset,
+        portal=portal,
     )
 
     # Set staleness expiry based on update frequency
@@ -213,13 +340,17 @@ async def download_resource(
 
     await ctx.report_progress(100, 100, "Done")
 
+    warning = truncation_warning(df)
     return md_response(
-        status="downloaded",
+        **({"warning": f"**{warning}**"} if warning else {}),
+        status="downloaded_truncated" if warning else "downloaded",
         table_name=table_name,
         row_count=len(df),
         columns=list(df.columns),
         dtypes={col: str(dtype) for col, dtype in df.dtypes.items()},
-        hint=f'Use query_cached tool with SQL like: SELECT * FROM "{table_name}" LIMIT 10',
+        hint=f"Use query_cached tool with SQL like: SELECT * FROM {quote_identifier(table_name)} LIMIT 10",
+        **_type_conversion_fields(type_notes),
+        **skipped_sheets_fields(df),
     )
 
 
@@ -230,13 +361,16 @@ async def cache_info(ctx: Context = None) -> str:
     Returns size, table count, and details for every cached resource.
     """
     cache = get_cache(ctx)
-    stats = cache.get_stats()
-    cached = cache.list_cached()
+
+    def _read():
+        cached = cache.list_cached()
+        return cache.get_stats(), [(c, get_staleness_info(cache, c["resource_id"])) for c in cached]
+
+    stats, cached = await asyncio.to_thread(_read)
 
     # Add staleness info for each cached resource
     items = []
-    for c in cached:
-        staleness = get_staleness_info(cache, c["resource_id"])
+    for c, staleness in cached:
         size_bytes = c.get("size_bytes", 0) or 0
         items.append({
             "table_name": c["table_name"],
@@ -275,12 +409,18 @@ async def cache_manage(
             raise ValueError("resource_id is required for 'remove' action")
         configs = get_lifespan_state(ctx)["portal_configs"]
         _, bare_id = parse_portal_id(resource_id, set(configs.keys()))
-        cache.remove_resource(bare_id)
+        removed = await asyncio.to_thread(cache.remove_resource, bare_id)
+        if not removed:
+            return md_response(
+                status="not_cached",
+                resource_id=bare_id,
+                detail="Nothing was removed: this resource is not in the cache. Use cache_info to list what is.",
+            )
         return md_response(status="removed", resource_id=bare_id)
 
     elif action == "clear":
-        count = len(cache.list_cached())
-        cache.remove_all()
+        count = len(await asyncio.to_thread(cache.list_cached))
+        await asyncio.to_thread(cache.remove_all)
         return md_response(status="cleared", removed_count=count)
 
     else:
@@ -298,7 +438,7 @@ async def refresh_cache(
         resource_id: Specific resource to refresh (prefixed or bare ID), or omit to refresh all
     """
     cache = get_cache(ctx)
-    cached = cache.list_cached()
+    cached = await asyncio.to_thread(cache.list_cached)
 
     bare_id = None
     if resource_id:
@@ -310,16 +450,17 @@ async def refresh_cache(
 
     http_client = get_lifespan_state(ctx)["http_client"]
     results = []
+    truncated: list[str] = []
     for i, item in enumerate(cached):
         await ctx.report_progress(i, len(cached), f"Refreshing {item['table_name']}...")
         try:
             portal = infer_portal_from_table(item["table_name"])
 
             ckan, _ = get_deps(ctx, portal)
-            if is_arcgis_portal(ctx, portal):
-                df, resource, dataset = await _download_arcgis_resource_data(ckan, item["resource_id"], http_client)
-            else:
-                df, resource, dataset = await _download_resource_data(ckan, item["resource_id"], http_client)
+            df, _, dataset = await download_for_table(
+                ckan, item["resource_id"], item["table_name"], http_client,
+                arcgis=is_arcgis_portal(ctx, portal),
+            )
             await asyncio.to_thread(
                 cache.store_resource,
                 resource_id=item["resource_id"],
@@ -331,8 +472,26 @@ async def refresh_cache(
             update_freq = dataset.get("update_frequency")
             expires_at = compute_expires_at(datetime.now(timezone.utc), update_freq)
             await asyncio.to_thread(cache.update_expires_at, item["resource_id"], expires_at)
-            results.append({"resource_id": item["resource_id"], "status": "refreshed", "new_row_count": len(df)})
-        except Exception as e:
-            results.append({"resource_id": item["resource_id"], "status": "error", "error": str(e)})
+            warning = truncation_warning(df)
+            if warning:
+                truncated.append(f"{item['resource_id']}: {warning}")
+            results.append({
+                "resource_id": item["resource_id"],
+                "status": "refreshed_truncated" if warning else "refreshed",
+                "new_row_count": len(df),
+                "detail": "incomplete - see warning" if warning else "",
+            })
+        except Exception as e:  # noqa: BLE001 - one failing resource must not abort the batch
+            # Same keys as the success rows: md_response builds the table
+            # header from the first row, so a differing "error" key vanished
+            # whenever a successful refresh came first.
+            results.append({
+                "resource_id": item["resource_id"],
+                "status": "error",
+                "new_row_count": None,
+                "detail": str(e),
+            })
 
+    if truncated:
+        return md_response(warning=[f"**{w}**" for w in truncated], refreshed=results)
     return md_response(refreshed=results)

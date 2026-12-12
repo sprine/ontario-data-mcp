@@ -10,7 +10,7 @@ Why separate from the main retrieval/query tools?
   ``download_resource`` because: (1) it requires geopandas which may not be
   installed, (2) it uses a different table prefix (geo_ vs ds_) so spatial tables
   are distinguishable in cache listings, (3) it has different format handling
-  (ZIP extraction, coordinate validation). Merging into download_resource would
+  (ZIP extraction, reprojection to EPSG:4326). Merging into download_resource would
   make that tool conditionally depend on geopandas and add spatial branching to
   a tool that non-spatial users never need.
 - ``spatial_query`` — runs point-in-polygon, bounding-box, and radius queries
@@ -20,7 +20,9 @@ Why separate from the main retrieval/query tools?
   the spatial extension is available and gives a clear error if not; (3) it
   accepts geographic parameters (lat/lng, radius_km, bbox) rather than raw SQL.
 - ``list_geo_datasets`` — searches specifically for datasets with spatial resource
-  formats (SHP, KML, GeoJSON, WMS, WFS). Kept separate from ``search_datasets``
+  formats (SHP, KML, GeoJSON) on the CKAN portals. ArcGIS Hub portals cannot
+  be filtered by resource format, so they are not searched and the response
+  says so. Kept separate from ``search_datasets``
   because spatial format filtering requires awareness of which format strings
   indicate geographic data — the model would need to know to pass
   resource_format="SHP" OR "KML" OR "GEOJSON" etc. to search_datasets, and
@@ -35,24 +37,184 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
+import os
+import zipfile
+
+import duckdb
 from fastmcp import Context
 
+from ontario_data.cache import quote_identifier
+from ontario_data.formatting import format_records, format_skipped_portals, md_response
 from ontario_data.server import READONLY, mcp
-from ontario_data.formatting import format_records, md_response
 from ontario_data.utils import (
-    fetch_bounded,
+    MAX_DOWNLOAD_BYTES,
+    DownloadTooLargeError,
+    FiltersNotSupportedError,
     SpatialExtensionError,
-    get_lifespan_state,
     arcgis_guard,
     fan_out,
+    fetch_bounded,
     get_cache,
     get_deps,
+    get_lifespan_state,
     is_arcgis_portal,
     make_geo_table_name,
     parse_portal_id,
     require_cached,
     resolve_resource_portal,
 )
+
+logger = logging.getLogger("ontario_data.geospatial")
+
+# Caps for zipped shapefiles. The download itself is already limited to
+# MAX_DOWNLOAD_BYTES by fetch_bounded, but a small archive can declare (and
+# inflate to) far more than that. Shapefile components compress a few times
+# over at most, so 4x the download cap leaves room for every legitimate
+# archive while still bounding disk use. A shapefile bundle is a handful of
+# files; 1,000 members is far beyond any real one.
+MAX_ZIP_EXTRACTED_BYTES = 4 * MAX_DOWNLOAD_BYTES
+MAX_ZIP_MEMBERS = 1000
+
+
+def _extract_zip_safely(
+    content: bytes,
+    dest_dir: str,
+    *,
+    max_bytes: int | None = None,
+    max_members: int | None = None,
+) -> None:
+    """Extract a zip archive into dest_dir, refusing unsafe archives.
+
+    Checked before anything is written: the member count, the total
+    uncompressed size the archive declares (zipfile never writes more than
+    the declared size of a member), and that no member escapes dest_dir.
+    """
+    max_bytes = MAX_ZIP_EXTRACTED_BYTES if max_bytes is None else max_bytes
+    max_members = MAX_ZIP_MEMBERS if max_members is None else max_members
+    root = os.path.realpath(dest_dir)
+    with zipfile.ZipFile(io.BytesIO(content)) as zf:
+        infos = zf.infolist()
+        if len(infos) > max_members:
+            raise DownloadTooLargeError(
+                f"Zip archive has {len(infos):,} entries, over the {max_members:,} entry limit."
+            )
+        total = sum(info.file_size for info in infos)
+        if total > max_bytes:
+            raise DownloadTooLargeError(
+                f"Zip archive would extract to {total / 1e6:.0f} MB, over the "
+                f"{max_bytes / 1e6:.0f} MB cap "
+                f"(set ONTARIO_DATA_MAX_DOWNLOAD_MB to raise it)."
+            )
+        for info in infos:
+            dest = os.path.realpath(os.path.join(root, info.filename))
+            if not dest.startswith(root + os.sep) and dest != root:
+                raise ValueError(f"Zip entry '{info.filename}' would extract outside target directory")
+        zf.extractall(root)
+
+
+def _parse_geo_bytes(content: bytes, fmt: str):
+    """Parse downloaded bytes of a geospatial resource into a GeoDataFrame."""
+    import geopandas as gpd
+
+    if fmt == "GEOJSON":
+        return gpd.read_file(io.BytesIO(content), driver="GeoJSON")
+    if fmt == "KML":
+        return gpd.read_file(io.BytesIO(content), driver="KML")
+    if fmt == "ZIP" or (fmt == "SHP" and content[:4] == b"PK\x03\x04"):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _extract_zip_safely(content, tmpdir)
+            return gpd.read_file(tmpdir)
+    raise ValueError(f"Unsupported geospatial format: {fmt}")
+
+
+def _to_lon_lat(gdf):
+    """Reproject a GeoDataFrame to EPSG:4326 (longitude/latitude) if needed.
+
+    spatial_query takes latitude/longitude and compares them with the stored
+    coordinates directly, so everything in the cache must be lon/lat. Ontario
+    shapefiles are very often in a projected CRS (UTM, MTM, Lambert) whose
+    coordinates are metres.
+
+    Returns ``(gdf, original_crs, warning)``. With no CRS information the
+    data is left as it is and a warning says so.
+    """
+    crs = getattr(gdf, "crs", None)
+    if crs is None:
+        warning = (
+            "The source has no coordinate reference system information. "
+            "Coordinates were stored unchanged and are assumed to be "
+            "longitude/latitude (EPSG:4326); spatial_query results are wrong if they are not."
+        )
+        if "geometry" in gdf.columns and len(gdf):
+            minx, miny, maxx, maxy = gdf.total_bounds
+            if not (-180 <= minx <= maxx <= 180 and -90 <= miny <= maxy <= 90):
+                warning += (
+                    " The coordinate values are outside the longitude/latitude range, "
+                    "so this data is almost certainly in a projected CRS."
+                )
+        return gdf, None, warning
+
+    original = crs.to_string()
+    # OGC:CRS84 is WGS 84 in lon/lat order — what EPSG:4326 means here too.
+    if crs.to_epsg() == 4326 or original.upper() == "OGC:CRS84":
+        return gdf, original, None
+    return gdf.to_crs(epsg=4326), original, None
+
+
+def _geo_frame_to_table(gdf):
+    """Turn a GeoDataFrame into the plain DataFrame stored in DuckDB.
+
+    Coordinates are reprojected to EPSG:4326 first (see _to_lon_lat).
+    Geometry becomes WKT text (geometry_wkt) plus geometry_type and crs
+    columns. Summary facts for the tool response go in ``df.attrs["geo"]``:
+    bounds, crs (as stored), original_crs (as published) and any warning.
+    """
+    import pandas as pd
+
+    gdf, original_crs, warning = _to_lon_lat(gdf)
+    crs = "EPSG:4326" if original_crs else None
+    df = gdf.copy()
+    bounds = None
+    if "geometry" in df.columns:
+        df["geometry_wkt"] = df["geometry"].apply(lambda g: g.wkt if g else None)
+        df["geometry_type"] = df["geometry"].apply(lambda g: g.geom_type if g else None)
+        if crs:
+            df["crs"] = crs
+        minx, miny, maxx, maxy = gdf.total_bounds
+        bounds = {"minx": minx, "miny": miny, "maxx": maxx, "maxy": maxy}
+        df = df.drop(columns=["geometry"])
+    df = pd.DataFrame(df)
+    df.attrs["geo"] = {
+        "bounds": bounds,
+        "crs": crs,
+        "original_crs": original_crs,
+        "warning": warning,
+    }
+    return df
+
+
+async def download_geo_resource_data(ckan, resource_id: str, http_client):
+    """Fetch and parse a geospatial resource (SHP/ZIP, KML, GeoJSON).
+
+    The geospatial counterpart of retrieval._download_resource_data, with the
+    same ``(df, resource, dataset)`` result, so load_geodata and refresh_cache
+    (tool and CLI) build ``geo_`` tables the same way.
+    """
+    resource = await ckan.resource_show(resource_id)
+    dataset_id = resource.get("package_id", "")
+    dataset = await ckan.package_show(dataset_id) if dataset_id else {}
+    fmt = (resource.get("format") or "").upper()
+    url = resource.get("url", "")
+
+    if not url:
+        raise ValueError(f"Resource '{resource_id}' has no download URL")
+
+    content = await fetch_bounded(http_client, url)
+    # Parsing and reprojecting is CPU-bound; keep it off the event loop.
+    df = await asyncio.to_thread(lambda: _geo_frame_to_table(_parse_geo_bytes(content, fmt)))
+    return df, resource, dataset
 
 
 @mcp.tool(annotations=READONLY)
@@ -63,13 +225,18 @@ async def load_geodata(
 ) -> str:
     """Download and cache a geospatial resource (SHP, KML, GeoJSON) into DuckDB with spatial support.
 
+    Coordinates are reprojected to longitude/latitude (EPSG:4326) so that
+    spatial_query works; the response reports the original CRS, and warns when
+    the source declares none.
+
+    Writes only to the local cache; nothing changes on the portal. The tool is
+    annotated read-only on purpose (see the README), although force_refresh
+    replaces this resource's own cached geo_ table.
+
     Args:
         resource_id: Prefixed resource ID (e.g. "toronto:abc123") or bare ID
         force_refresh: Re-download even if cached
     """
-    import geopandas as gpd
-    import pandas as pd
-
     configs = get_lifespan_state(ctx)["portal_configs"]
     portal, bare_id = parse_portal_id(resource_id, set(configs.keys()))
 
@@ -81,85 +248,47 @@ async def load_geodata(
 
     cache = get_cache(ctx)
 
-    if cache.is_cached(bare_id) and not force_refresh:
-        table_name = cache.get_table_name(bare_id)
+    if not force_refresh and await asyncio.to_thread(cache.is_cached, bare_id):
+        table_name = await asyncio.to_thread(cache.get_table_name, bare_id)
         return md_response(status="already_cached", table_name=table_name)
 
     if not portal:
         portal, bare_id = await resolve_resource_portal(ctx, resource_id)
 
     ckan, _ = get_deps(ctx, portal)
-    resource = await ckan.resource_show(bare_id)
-    dataset_id = resource.get("package_id", "")
-    dataset = await ckan.package_show(dataset_id) if dataset_id else {}
-    fmt = (resource.get("format") or "").upper()
-    url = resource.get("url", "")
-
-    if not url:
-        raise ValueError(f"Resource '{bare_id}' has no download URL")
 
     await ctx.report_progress(0, 100, "Downloading geospatial data...")
 
     http_client = get_lifespan_state(ctx)["http_client"]
-    content = await fetch_bounded(http_client, url)
-
-    await ctx.report_progress(50, 100, "Parsing geospatial data...")
-
-    if fmt == "GEOJSON":
-        gdf = gpd.read_file(io.BytesIO(content), driver="GeoJSON")
-    elif fmt == "KML":
-        gdf = gpd.read_file(io.BytesIO(content), driver="KML")
-    elif fmt == "ZIP" or (fmt == "SHP" and content[:4] == b"PK\x03\x04"):
-        import os
-        import tempfile
-        import zipfile
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with zipfile.ZipFile(io.BytesIO(content)) as zf:
-                for member in zf.namelist():
-                    dest = os.path.realpath(os.path.join(tmpdir, member))
-                    if not dest.startswith(os.path.realpath(tmpdir) + os.sep) and dest != os.path.realpath(tmpdir):
-                        raise ValueError(f"Zip entry '{member}' would extract outside target directory")
-                zf.extractall(tmpdir)
-            gdf = gpd.read_file(tmpdir)
-    else:
-        raise ValueError(f"Unsupported geospatial format: {fmt}")
+    df, resource, dataset = await download_geo_resource_data(ckan, bare_id, http_client)
+    geo = df.attrs.get("geo", {})
 
     await ctx.report_progress(80, 100, "Storing in DuckDB...")
-
-    # Convert geometry to WKT for DuckDB storage
-    df = gdf.copy()
-    if "geometry" in df.columns:
-        df["geometry_wkt"] = df["geometry"].apply(lambda g: g.wkt if g else None)
-        df["geometry_type"] = df["geometry"].apply(lambda g: g.geom_type if g else None)
-        if hasattr(gdf, "crs") and gdf.crs:
-            df["crs"] = str(gdf.crs)
-        bounds = gdf.total_bounds  # [minx, miny, maxx, maxy]
-        df = df.drop(columns=["geometry"])
-    else:
-        bounds = None
 
     table_name = make_geo_table_name(dataset.get("name", ""), bare_id, portal=portal)
 
     await asyncio.to_thread(
         cache.store_resource,
         resource_id=bare_id,
-        dataset_id=dataset_id,
+        dataset_id=resource.get("package_id", ""),
         table_name=table_name,
-        df=pd.DataFrame(df),
-        source_url=url,
+        df=df,
+        source_url=resource.get("url", ""),
     )
 
     await ctx.report_progress(100, 100, "Done")
 
     return md_response(
+        **({"warning": f"**{geo['warning']}**"} if geo.get("warning") else {}),
         status="loaded",
         table_name=table_name,
         row_count=len(df),
         columns=list(df.columns),
         geometry_types=df["geometry_type"].unique().tolist() if "geometry_type" in df.columns else [],
-        bounds={"minx": bounds[0], "miny": bounds[1], "maxx": bounds[2], "maxy": bounds[3]} if bounds is not None else None,
-        crs=str(gdf.crs) if hasattr(gdf, "crs") and gdf.crs else None,
-        hint=f'Query with: SELECT * FROM "{table_name}" LIMIT 10',
+        bounds=geo.get("bounds"),
+        crs=geo.get("crs"),
+        original_crs=geo.get("original_crs"),
+        hint=f"Query with: SELECT * FROM {quote_identifier(table_name)} LIMIT 10",
     )
 
 
@@ -189,16 +318,9 @@ async def spatial_query(
     # the intended cap in DuckDB, and very large values could exhaust memory.
     limit = max(1, min(limit, 10_000))
 
-    cache = get_cache(ctx)
-    table_name = require_cached(cache, resource_id)
-
-    if not cache.has_spatial_extension:
-        raise SpatialExtensionError(
-            "DuckDB spatial extension is not available. "
-            "Spatial queries require the spatial extension to be installed."
-        )
-
-    # Validate coordinates
+    # Validate the request before looking at the cache or the spatial
+    # extension: a bad coordinate is the caller's mistake and should be
+    # reported as such whether or not the extension happens to be installed.
     if latitude is not None and not (-90 <= latitude <= 90):
         raise ValueError(f"Latitude {latitude} out of range. Must be between -90 and 90.")
     if longitude is not None and not (-180 <= longitude <= 180):
@@ -209,23 +331,45 @@ async def spatial_query(
         if len(bbox) != 4:
             raise ValueError(f"Bounding box must have 4 values [min_lng, min_lat, max_lng, max_lat], got {len(bbox)}.")
         if not (-180 <= bbox[0] <= 180 and -180 <= bbox[2] <= 180):
-            raise ValueError(f"Bounding box longitudes out of range (-180 to 180).")
+            raise ValueError("Bounding box longitudes out of range (-180 to 180).")
         if not (-90 <= bbox[1] <= 90 and -90 <= bbox[3] <= 90):
-            raise ValueError(f"Bounding box latitudes out of range (-90 to 90).")
+            raise ValueError("Bounding box latitudes out of range (-90 to 90).")
 
-    if operation == "contains_point" and latitude is not None and longitude is not None:
+    has_point = latitude is not None and longitude is not None
+    required_present = {
+        "contains_point": has_point,
+        "within_radius": has_point and radius_km is not None,
+        "within_bbox": bool(bbox),
+    }
+    if not required_present.get(operation, False):
+        raise ValueError(
+            f"Invalid operation '{operation}' or missing parameters. "
+            f"Valid: contains_point (lat, lng), within_radius (lat, lng, radius_km), within_bbox (bbox)"
+        )
+
+    cache = get_cache(ctx)
+    table_name = await asyncio.to_thread(require_cached, cache, resource_id)
+    table = quote_identifier(table_name)
+
+    if not cache.has_spatial_extension:
+        raise SpatialExtensionError(
+            "DuckDB spatial extension is not available. "
+            "Spatial queries require the spatial extension to be installed."
+        )
+
+    if operation == "contains_point":
         sql = f"""
             SELECT *, ST_Distance(
                 ST_GeomFromText(geometry_wkt),
                 ST_Point(?, ?)
             ) as distance
-            FROM "{table_name}"
+            FROM {table}
             WHERE geometry_wkt IS NOT NULL
             AND ST_Contains(ST_GeomFromText(geometry_wkt), ST_Point(?, ?))
             LIMIT {limit}
         """
         params = [longitude, latitude, longitude, latitude]
-    elif operation == "within_radius" and latitude is not None and longitude is not None and radius_km is not None:
+    elif operation == "within_radius":
         import math
         # Haversine-based radius query (correct at all latitudes).
         # Use a degree bounding box as a cheap pre-filter, with cosine
@@ -236,7 +380,7 @@ async def spatial_query(
         sql = f"""
             WITH centroid AS (
                 SELECT ST_Centroid(ST_GeomFromText(geometry_wkt)) AS c, *
-                FROM "{table_name}"
+                FROM {table}
                 WHERE geometry_wkt IS NOT NULL
                   AND ST_Y(ST_Centroid(ST_GeomFromText(geometry_wkt)))
                       BETWEEN ? - ? AND ? + ?
@@ -260,10 +404,10 @@ async def spatial_query(
             latitude, latitude, longitude,               # haversine
             radius_km,                                   # final filter
         ]
-    elif operation == "within_bbox" and bbox and len(bbox) == 4:
+    else:  # within_bbox
         sql = f"""
             SELECT *
-            FROM "{table_name}"
+            FROM {table}
             WHERE geometry_wkt IS NOT NULL
             AND ST_Intersects(
                 ST_GeomFromText(geometry_wkt),
@@ -272,32 +416,30 @@ async def spatial_query(
             LIMIT {limit}
         """
         params = list(bbox)
-    else:
-        raise ValueError(
-            f"Invalid operation '{operation}' or missing parameters. "
-            f"Valid: contains_point (lat, lng), within_radius (lat, lng, radius_km), within_bbox (bbox)"
-        )
 
-    records = cache.execute_sql_dict(sql, params=params)
+    def _run() -> str:
+        records = cache.execute_sql_dict(sql, params=params)
 
-    if not records:
-        # Provide context when no results found
-        parts = [format_records(records, row_count=0)]
-        try:
-            total = cache.execute_sql(f'SELECT COUNT(*) FROM "{table_name}" WHERE geometry_wkt IS NOT NULL')[0][0]
-            if total > 0:
-                context = f"No features found"
-                if operation == "within_radius":
-                    context += f" within {radius_km}km of ({latitude}, {longitude})"
-                elif operation == "contains_point":
-                    context += f" containing point ({latitude}, {longitude})"
-                context += f". The table has {total:,} features with geometry."
-                parts.append(context)
-        except Exception:
-            pass
-        return "\n".join(parts)
+        if not records:
+            # Provide context when no results found
+            parts = [format_records(records, row_count=0)]
+            try:
+                total = cache.execute_sql(f'SELECT COUNT(*) FROM {table} WHERE geometry_wkt IS NOT NULL')[0][0]
+                if total > 0:
+                    context = "No features found"
+                    if operation == "within_radius":
+                        context += f" within {radius_km}km of ({latitude}, {longitude})"
+                    elif operation == "contains_point":
+                        context += f" containing point ({latitude}, {longitude})"
+                    context += f". The table has {total:,} features with geometry."
+                    parts.append(context)
+            except duckdb.Error as exc:
+                logger.debug("Could not count features in %s: %s", table, exc)
+            return "\n".join(parts)
 
-    return format_records(records, row_count=len(records))
+        return format_records(records, row_count=len(records))
+
+    return await asyncio.to_thread(_run)
 
 
 @mcp.tool(annotations=READONLY)
@@ -309,14 +451,23 @@ async def list_geo_datasets(
 ) -> str:
     """Find all datasets that contain geospatial resources (SHP, KML, GeoJSON).
 
+    Only CKAN portals (Ontario, Toronto) are searched: the lookup filters on
+    resource format, which ArcGIS Hub portals cannot do. The response says
+    which portals were searched, and names any CKAN portal that failed.
+
     Args:
         format_filter: Filter to specific format: "SHP", "KML", "GEOJSON", or None for all
         limit: Max results per portal
         portal: Narrow to one portal. Default: all portals.
     """
     geo_formats = [format_filter.upper()] if format_filter else ["SHP", "KML", "GEOJSON"]
+    configs = get_lifespan_state(ctx)["portal_configs"]
 
     async def _list_geo(portal_key: str) -> list[dict]:
+        if is_arcgis_portal(ctx, portal_key):
+            # The search is a CKAN res_format filter; ArcGIS Hub would ignore
+            # it and return arbitrary datasets.
+            raise FiltersNotSupportedError("resource-format filter not supported")
         ckan, _ = get_deps(ctx, portal_key)
         datasets = []
         seen_ids = set()
@@ -340,8 +491,27 @@ async def list_geo_datasets(
 
     raw = await fan_out(ctx, portal, _list_geo)
     all_datasets = []
-    for _, result, error in raw:
-        if result and not error:
-            all_datasets.extend(result)
+    searched = []
+    not_searched = []
+    skipped = []
+    for portal_key, result, error in raw:
+        if error is None:
+            searched.append(portal_key)
+            all_datasets.extend(result or [])
+        elif is_arcgis_portal(ctx, portal_key):
+            not_searched.append(portal_key)
+        else:
+            # A CKAN portal that failed: say so, or the list looks complete.
+            skipped.append({"portal": portal_key, "portal_name": configs[portal_key].name, "reason": error})
 
-    return md_response(total=len(all_datasets), datasets=all_datasets[:limit])
+    ckan_names = ", ".join(configs[k].name for k in searched) or "none"
+    note = f"Searched CKAN portals only ({ckan_names})."
+    if not_searched:
+        note += (
+            f" ArcGIS Hub portals ({', '.join(not_searched)}) cannot be filtered by "
+            f"resource format and were not searched; use search_datasets with a "
+            f"portal parameter to browse them."
+        )
+
+    text = md_response(total=len(all_datasets), searched=note, datasets=all_datasets[:limit])
+    return text + ("\n" + format_skipped_portals(skipped) if skipped else "")

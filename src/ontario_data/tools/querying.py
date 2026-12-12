@@ -33,30 +33,32 @@ imply purposeful data extraction. Different mental models, different use cases.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from datetime import datetime, timezone
 from typing import Any
 
+import duckdb
 from fastmcp import Context
 from fastmcp.tools.tool import ToolResult
 
-logger = logging.getLogger("ontario_data.querying")
-
-from ontario_data.cache import InvalidQueryError
+from ontario_data.cache import InvalidQueryError, extract_table_names, quote_identifier
 from ontario_data.formatting import format_records
 from ontario_data.server import READONLY, mcp
+from ontario_data.staleness import staleness_from_timestamps
 from ontario_data.utils import (
-    get_lifespan_state,
     arcgis_guard,
     fan_out,
     get_cache,
     get_deps,
+    get_lifespan_state,
     is_arcgis_portal,
     parse_portal_id,
     strip_internal_fields,
     unwrap_first_match,
 )
+
+logger = logging.getLogger("ontario_data.querying")
 
 MAX_QUERY_ROWS = 2000
 
@@ -93,7 +95,15 @@ _QUERY_CACHED_OUTPUT_SCHEMA = {
 
 _COUNT_STAR_RE = re.compile(r"\bCOUNT\s*\(\s*\*\s*\)", re.IGNORECASE)
 _GROUP_BY_RE = re.compile(r"\bGROUP\s+BY\b", re.IGNORECASE)
-_TABLE_RE = re.compile(r'FROM\s+"([^"]+)"', re.IGNORECASE)
+def _visible_fields(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """Field name/type pairs of a datastore result, without CKAN's internal `_id`-style columns."""
+    return [
+        {"name": f["id"], "type": f.get("type")}
+        for f in result.get("fields", [])
+        if not f["id"].startswith("_")
+    ]
+
+
 _QUANTITY_PATTERNS = re.compile(
     r"(count|quantity|number|no_of|total|amount|exceedances|num_)",
     re.IGNORECASE,
@@ -111,19 +121,19 @@ def _generate_query_warnings(
     warnings: list[str] = []
 
     # Extract table name(s) from SQL
-    table_matches = _TABLE_RE.findall(sql)
+    table_matches = extract_table_names(sql)
 
     # 1. COUNT(*) when a quantity column exists
     if _COUNT_STAR_RE.search(sql) and table_matches:
         table = table_matches[0]
         try:
-            columns = cache.execute_sql(f'DESCRIBE "{table}"')
+            columns = cache.execute_sql(f"DESCRIBE {quote_identifier(table)}")
             col_names = [c[0] for c in columns]
             quantity_cols = [c for c in col_names if _QUANTITY_PATTERNS.search(c)]
             if quantity_cols:
                 warnings.append(
                     f"This table has columns that may contain per-row counts: "
-                    f"{quantity_cols}. Consider SUM(\"{quantity_cols[0]}\") instead of COUNT(*)."
+                    f"{quantity_cols}. Consider SUM({quote_identifier(quantity_cols[0])}) instead of COUNT(*)."
                 )
         except Exception:
             logger.debug("Failed to check quantity columns for table %s", table, exc_info=True)
@@ -132,7 +142,7 @@ def _generate_query_warnings(
     if not results and table_matches:
         table = table_matches[0]
         try:
-            total = cache.execute_sql(f'SELECT COUNT(*) FROM "{table}"')[0][0]
+            total = cache.execute_sql(f"SELECT COUNT(*) FROM {quote_identifier(table)}")[0][0]
             if total > 0:
                 warnings.append(
                     f"0 rows returned but table has {total:,} rows. "
@@ -145,7 +155,7 @@ def _generate_query_warnings(
     if 1 <= len(results) <= 3 and _GROUP_BY_RE.search(sql) and table_matches:
         table = table_matches[0]
         try:
-            total = cache.execute_sql(f'SELECT COUNT(*) FROM "{table}"')[0][0]
+            total = cache.execute_sql(f"SELECT COUNT(*) FROM {quote_identifier(table)}")[0][0]
             if total > 1000:
                 warnings.append(
                     f"Only {len(results)} groups from {total:,} rows. "
@@ -202,7 +212,7 @@ async def query_resource(
         results = await fan_out(ctx, None, _query, first_match=True)
         _, result = unwrap_first_match(results, bare_id, "Resource")
 
-    field_info = [{"name": f["id"], "type": f.get("type")} for f in result.get("fields", []) if not f["id"].startswith("_")]
+    field_info = _visible_fields(result)
     clean_records = strip_internal_fields(result.get("records", []))
 
     return format_records(clean_records, row_count=len(clean_records), total=result.get("total", 0), fields=field_info)
@@ -232,44 +242,28 @@ async def sql_query(
         return arcgis_guard("", alternative="download_resource + query_cached")
 
     result = await ckan.datastore_sql(sql)
-    field_info = [{"name": f["id"], "type": f.get("type")} for f in result.get("fields", []) if not f["id"].startswith("_")]
+    field_info = _visible_fields(result)
     clean_records = strip_internal_fields(result.get("records", []))
 
     return format_records(clean_records, row_count=len(clean_records), fields=field_info)
 
 
-@mcp.tool(annotations=READONLY, output_schema=_QUERY_CACHED_OUTPUT_SCHEMA)
-async def query_cached(
-    sql: str,
-    ctx: Context = None,
-) -> ToolResult:
-    """Run a SQL query against locally cached data in DuckDB.
-
-    Use table names from download_resource or cache_info.
-    Supports full DuckDB SQL: aggregations, window functions, CTEs, JOINs across tables.
-
-    Use SUM(quantity_col) not COUNT(*) when rows contain per-row counts (e.g.
-    a "count" or "number_of" column). COUNT(*) counts rows, not quantities.
-    Column names vary across resources in the same dataset — always DESCRIBE first.
-    Use SELECT * RENAME ("old col" AS new_col) to normalize column names when joining across datasets.
-    Values containing semicolons should be matched with LIKE patterns, not = equality.
-    Quote table names with double quotes in SQL.
-
-    Args:
-        sql: SQL query (e.g. SELECT * FROM "ds_my_table_abc12345" LIMIT 10)
-    """
-    cache = get_cache(ctx)
+def _run_cached_query(cache, sql: str) -> ToolResult:
+    """Execute a query_cached request. Synchronous: call it via asyncio.to_thread."""
     try:
         results, fields = cache.query_with_meta(sql, max_rows=MAX_QUERY_ROWS)
 
         # --- Truncation (Item 2) ---
         truncated_total = None
+        total_is_exact = True
         if len(results) > MAX_QUERY_ROWS:
             try:
-                count_row = cache.execute_sql(f"SELECT COUNT(*) FROM ({sql})")
-                truncated_total = count_row[0][0]
-            except Exception:
+                # Sandboxed and subject to QUERY_TIMEOUT, like the query itself.
+                truncated_total = cache.count_rows(sql)
+            except (duckdb.Error, InvalidQueryError):
+                # Not countable (or too slow): all we know is "more than the cap".
                 truncated_total = len(results)
+                total_is_exact = False
             results = results[:MAX_QUERY_ROWS]
 
         # --- Post-query heuristic warnings (Item 5) ---
@@ -294,7 +288,7 @@ async def query_cached(
         if truncated_total is not None and truncated_total > MAX_QUERY_ROWS:
             parts.append(
                 f"\n**Warning:** Results truncated to {MAX_QUERY_ROWS:,} of "
-                f"{truncated_total:,} rows. Add a LIMIT, WHERE, or aggregation "
+                f"{'' if total_is_exact else 'at least '}{truncated_total:,} rows. Add a LIMIT, WHERE, or aggregation "
                 f"to your query for accurate analysis."
             )
 
@@ -305,19 +299,17 @@ async def query_cached(
                 parts.append(f"⚠ {w}")
 
         # --- Data provenance (Item 10) ---
-        table_names_in_sql = _TABLE_RE.findall(sql)
+        table_names_in_sql = extract_table_names(sql)
         if table_names_in_sql:
             try:
                 table_metas = cache.get_tables_metadata(table_names_in_sql)
                 for tm in table_metas:
                     downloaded = str(tm["downloaded_at"]).split(".")[0] if tm["downloaded_at"] else "unknown"
-                    expires = tm.get("expires_at")
-                    if expires:
-                        now = datetime.now(timezone.utc)
-                        is_stale = now > expires if hasattr(expires, '__gt__') else False
-                        status = "**stale**" if is_stale else "fresh"
-                    else:
-                        status = "unknown"
+                    # DuckDB returns naive (UTC) timestamps; comparing them
+                    # with an aware "now" here used to raise TypeError, which
+                    # the except below swallowed along with the whole line.
+                    staleness = staleness_from_timestamps(tm["downloaded_at"], tm.get("expires_at"))
+                    status = "unknown" if staleness is None else "**stale**" if staleness["is_stale"] else "fresh"
                     parts.append(
                         f"\n**Source:** `{tm['table_name']}` | "
                         f"Resource: `{tm['resource_id']}` | "
@@ -348,6 +340,30 @@ async def query_cached(
         raise InvalidQueryError(augmented) from e
 
 
+@mcp.tool(annotations=READONLY, output_schema=_QUERY_CACHED_OUTPUT_SCHEMA)
+async def query_cached(
+    sql: str,
+    ctx: Context = None,
+) -> ToolResult:
+    """Run a SQL query against locally cached data in DuckDB.
+
+    Use table names from download_resource or cache_info.
+    Supports full DuckDB SQL: aggregations, window functions, CTEs, JOINs across tables.
+
+    Use SUM(quantity_col) not COUNT(*) when rows contain per-row counts (e.g.
+    a "count" or "number_of" column). COUNT(*) counts rows, not quantities.
+    Column names vary across resources in the same dataset — always DESCRIBE first.
+    Use SELECT * RENAME ("old col" AS new_col) to normalize column names when joining across datasets.
+    Quote table names with double quotes in SQL.
+
+    Args:
+        sql: SQL query (e.g. SELECT * FROM "ds_my_table_abc12345" LIMIT 10)
+    """
+    # DuckDB work blocks; keep it off the event loop so other requests
+    # (and progress/cancellation messages) are still served meanwhile.
+    return await asyncio.to_thread(_run_cached_query, get_cache(ctx), sql)
+
+
 @mcp.tool(annotations=READONLY)
 async def preview_data(
     resource_id: str,
@@ -376,7 +392,9 @@ async def preview_data(
         results = await fan_out(ctx, None, _preview, first_match=True)
         _, result = unwrap_first_match(results, bare_id, "Resource")
 
-    field_info = [{"name": f["id"], "type": f.get("type")} for f in result.get("fields", []) if not f["id"].startswith("_")]
+    field_info = _visible_fields(result)
     clean_records = strip_internal_fields(result.get("records", []))
 
-    return format_records(clean_records, row_count=len(clean_records), total=result.get("total", 0), preview=True, fields=field_info)
+    return format_records(
+        clean_records, row_count=len(clean_records), total=result.get("total", 0), preview=True, fields=field_info,
+    )

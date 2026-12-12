@@ -10,7 +10,9 @@ import json
 import sys
 from datetime import datetime, timezone
 
-from ontario_data.cache import CacheManager
+import duckdb
+
+from ontario_data.cache import CacheManager, InvalidQueryError
 from ontario_data.portals import PORTALS, PortalType
 from ontario_data.staleness import get_staleness_info
 from ontario_data.utils import infer_portal_from_table, parse_portal_id
@@ -52,11 +54,12 @@ def cmd_list(args: argparse.Namespace) -> None:
     cache = _make_cache(quiet=args.json)
     cached = cache.list_cached()
 
-    if not cached:
+    if not cached and not args.json:
         print("Cache is empty.")
         return
 
     if args.json:
+        # Always valid JSON: an empty cache is "[]", not a sentence.
         for item in cached:
             staleness = get_staleness_info(cache, item["resource_id"])
             item["is_stale"] = staleness["is_stale"] if staleness else None
@@ -97,7 +100,7 @@ def cmd_query(args: argparse.Namespace) -> None:
     cache = _make_cache()
     try:
         results = cache.query(args.sql)
-    except Exception as e:
+    except (InvalidQueryError, duckdb.Error) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
 
@@ -157,14 +160,12 @@ def cmd_refresh(args: argparse.Namespace) -> None:
         import httpx
 
         from ontario_data.staleness import compute_expires_at
-        from ontario_data.tools.retrieval import (
-            _download_arcgis_resource_data,
-            _download_resource_data,
-        )
+        from ontario_data.tools.retrieval import download_for_table, truncation_warning
 
         async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as http:
             print(f"Downloading {bare_id} from {portal}...")
-            if config.portal_type == PortalType.ARCGIS_HUB:
+            arcgis = config.portal_type == PortalType.ARCGIS_HUB
+            if arcgis:
                 from ontario_data.arcgis_client import ArcGISHubClient
 
                 client = ArcGISHubClient(
@@ -174,14 +175,15 @@ def cmd_refresh(args: argparse.Namespace) -> None:
                     org_title=config.name.replace(" Open Data", ""),
                     owner_filter=config.owner_filter,
                 )
-                df, resource, dataset = await _download_arcgis_resource_data(
-                    client, bare_id, http
-                )
             else:
                 from ontario_data.ckan_client import CKANClient
 
                 client = CKANClient(base_url=config.base_url, http_client=http)
-                df, resource, dataset = await _download_resource_data(client, bare_id, http)
+
+            # geo_ tables are rebuilt by the geospatial loader.
+            df, resource, dataset = await download_for_table(
+                client, bare_id, meta["table_name"], http, arcgis=arcgis,
+            )
 
             cache.store_resource(
                 resource_id=bare_id,
@@ -196,6 +198,9 @@ def cmd_refresh(args: argparse.Namespace) -> None:
             cache.update_expires_at(bare_id, expires_at)
 
             print(f"Refreshed {bare_id}: {len(df)} rows -> {meta['table_name']}")
+            warning = truncation_warning(df)
+            if warning:
+                print(f"WARNING: {warning}", file=sys.stderr)
 
     asyncio.run(_do_refresh())
 

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import re
+import socket
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, TypeVar
+from urllib.parse import urljoin, urlsplit
+
+import httpx
 
 from ontario_data.cache import CacheManager, InvalidQueryError  # noqa: F401
 from ontario_data.portals import PORTALS, PortalType
@@ -15,12 +20,31 @@ if TYPE_CHECKING:
 
 # Re-export for consumers
 __all__ = [
-    "ResourceNotCachedError", "DatastoreNotAvailableError", "SpatialExtensionError",
-    "get_deps", "get_cache", "parse_portal_id", "fan_out", "unwrap_first_match",
-    "resolve_dataset", "resolve_resource_portal", "strip_internal_fields",
-    "make_table_name", "make_geo_table_name", "require_cached", "infer_portal_from_table",
-    "arcgis_guard", "is_arcgis_portal", "get_lifespan_state",
-    "fetch_bounded", "DownloadTooLargeError",
+    "BlockedHostError",
+    "DatastoreNotAvailableError",
+    "DownloadTooLargeError",
+    "FiltersNotSupportedError",
+    "PortalError",
+    "ResourceNotCachedError",
+    "SpatialExtensionError",
+    "arcgis_guard",
+    "check_download_url",
+    "fan_out",
+    "fetch_bounded",
+    "get_cache",
+    "get_deps",
+    "get_lifespan_state",
+    "infer_portal_from_table",
+    "is_arcgis_portal",
+    "is_transient_error",
+    "make_geo_table_name",
+    "make_table_name",
+    "parse_portal_id",
+    "require_cached",
+    "resolve_dataset",
+    "resolve_resource_portal",
+    "strip_internal_fields",
+    "unwrap_first_match",
 ]
 
 T = TypeVar("T")
@@ -28,17 +52,23 @@ T = TypeVar("T")
 
 class ResourceNotCachedError(Exception):
     """Raised when a tool requires cached data that doesn't exist."""
-    pass
 
 
 class DatastoreNotAvailableError(Exception):
     """Raised when a resource has no datastore."""
-    pass
 
 
 class SpatialExtensionError(Exception):
     """Raised when DuckDB spatial extension is not available."""
-    pass
+
+
+class FiltersNotSupportedError(Exception):
+    """Raised for a portal that cannot apply the filters a tool was given.
+
+    Raised inside a fan_out callback so the portal is reported as skipped
+    (with this message as the reason) instead of contributing unfiltered
+    results.
+    """
 
 
 def get_lifespan_state(ctx: Context) -> dict:
@@ -91,6 +121,61 @@ def parse_portal_id(id_str: str, known_portals: set[str]) -> tuple[str | None, s
     return None, id_str
 
 
+# HTTP statuses that mean "try again later" rather than "this does not exist".
+TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
+
+def is_transient_error(exc: BaseException) -> bool:
+    """True if *exc* is a rate limit, server error, timeout or connection
+    failure — something a retry may fix — judged from the exception's type
+    and HTTP status, never from its text.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in TRANSIENT_STATUS_CODES
+    if isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+        return True
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+        return True
+    # Portal client errors that carry the HTTP status (e.g. CKANError).
+    return getattr(exc, "status_code", None) in TRANSIENT_STATUS_CODES
+
+
+class PortalError(str):
+    """A portal's error message from fan_out, plus whether it was transient.
+
+    It is a str so the ``(portal, result, error)`` tuples keep their shape
+    and existing callers can go on formatting the error. The ``transient``
+    flag is set from the exception itself (see is_transient_error); the
+    message is free text that includes URLs and IDs — a resource ID such as
+    "5003e..." or a host with "connect" in it used to be mistaken for an
+    HTTP 500 or a connection failure when the text was searched.
+    """
+
+    transient: bool
+
+    def __new__(cls, message: str, transient: bool = False):
+        obj = super().__new__(cls, message)
+        obj.transient = transient
+        return obj
+
+    @classmethod
+    def from_exception(cls, exc: BaseException) -> PortalError:
+        return cls(_describe_exception(exc), transient=is_transient_error(exc))
+
+
+def _describe_exception(exc: BaseException) -> str:
+    """A reason that is never empty.
+
+    Timeouts in particular often have no message at all (httpx.ReadTimeout(""),
+    asyncio.TimeoutError()); an empty reason made the failure look like a
+    success to anything that tested the error for truthiness.
+    """
+    text = str(exc).strip()
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError, asyncio.TimeoutError)):
+        return f"request timed out ({text})" if text else f"request timed out ({type(exc).__name__})"
+    return text or type(exc).__name__
+
+
 async def fan_out(
     ctx: Context,
     portal: str | None,
@@ -101,7 +186,9 @@ async def fan_out(
     """Run fn(portal_key) across portals.
 
     first_match=False (default): asyncio.gather all portals, collect all results.
-      Returns [(portal_key, result_or_None, error_or_None), ...].
+      Returns [(portal_key, result_or_None, error_or_None), ...]. An error is
+      a PortalError: the message as a str (never empty), with a ``transient``
+      flag. Test it with ``error is not None``, not truthiness.
     first_match=True: try portals sequentially in PORTALS dict order.
       Return on first success. Swallow errors and continue.
       On all-fail, return all errors so caller can build a diagnostic message.
@@ -111,10 +198,7 @@ async def fan_out(
     """
     configs = get_lifespan_state(ctx)["portal_configs"]
 
-    if portal:
-        keys = [portal]
-    else:
-        keys = list(configs.keys())
+    keys = [portal] if portal else list(configs.keys())
 
     if first_match:
         errors: list[tuple[str, None, str]] = []
@@ -122,8 +206,8 @@ async def fan_out(
             try:
                 result = await fn(key)
                 return [(key, result, None)]
-            except Exception as exc:
-                errors.append((key, None, str(exc)))
+            except Exception as exc:  # noqa: BLE001 - any portal failure becomes an error entry
+                errors.append((key, None, PortalError.from_exception(exc)))
         return errors
 
     # Parallel fan-out
@@ -131,13 +215,10 @@ async def fan_out(
         try:
             result = await fn(key)
             return (key, result, None)
-        except Exception as exc:
-            return (key, None, str(exc))
+        except Exception as exc:  # noqa: BLE001 - any portal failure becomes an error entry
+            return (key, None, PortalError.from_exception(exc))
 
     return list(await asyncio.gather(*[_safe(k) for k in keys]))
-
-
-_TRANSIENT_INDICATORS = ("429", "500", "502", "503", "504", "timeout", "timed out", "connect")
 
 
 def unwrap_first_match(
@@ -160,10 +241,7 @@ def unwrap_first_match(
         if results
         else "no portals available"
     )
-    has_transient = any(
-        any(indicator in (err or "").lower() for indicator in _TRANSIENT_INDICATORS)
-        for _, _, err in (results or [])
-    )
+    has_transient = any(getattr(err, "transient", False) for _, _, err in (results or []))
     if has_transient:
         raise ValueError(
             f"{entity_type} '{bare_id}': one or more portals returned a transient error "
@@ -309,10 +387,94 @@ def require_cached(cache: CacheManager, resource_id: str) -> str:
 
 class DownloadTooLargeError(Exception):
     """Raised when a remote file exceeds the configured download cap."""
-    pass
 
 
 MAX_DOWNLOAD_BYTES = int(float(os.environ.get("ONTARIO_DATA_MAX_DOWNLOAD_MB", "500")) * 1024 * 1024)
+
+
+class BlockedHostError(ValueError):
+    """Raised when a download URL points at a local or private-network address."""
+
+
+# Downloads may follow at most this many redirects (httpx's own default is 20).
+MAX_DOWNLOAD_REDIRECTS = 10
+
+# Lookups slower than this are left to the HTTP client, which fails on its own
+# if the name really cannot be resolved.
+_RESOLVE_TIMEOUT_S = 5.0
+
+
+def _private_hosts_allowed() -> bool:
+    """ONTARIO_DATA_ALLOW_PRIVATE_HOSTS=1 lifts the block, e.g. for a portal
+    mirror on the local network. Read on every call so tests can toggle it."""
+    return os.environ.get("ONTARIO_DATA_ALLOW_PRIVATE_HOSTS", "").strip().lower() in ("1", "true", "yes")
+
+
+def _is_public_ip(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%", 1)[0])  # drop an IPv6 zone id
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+async def _resolve_host(host: str, port: int) -> list[str]:
+    """Addresses a host name resolves to, or [] when the lookup fails.
+
+    Tests replace this (see conftest.py) so the suite never touches DNS.
+    """
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), _RESOLVE_TIMEOUT_S,
+        )
+    except (OSError, asyncio.TimeoutError):
+        return []
+    return [info[4][0] for info in infos]
+
+
+async def check_download_url(url: str) -> None:
+    """Refuse a download URL that is not http(s) or points at a local or
+    private-network address.
+
+    Portal metadata controls these URLs. Public hosts are all allowed, since
+    portals legitimately link to third-party sites, but a resource URL (or a
+    redirect) aimed at localhost, the private ranges, link-local addresses
+    such as the cloud metadata service, or any other non-public address is
+    refused. Host names are resolved first; when a lookup fails the request
+    is left to the HTTP client. This narrows the risk rather than closing it
+    completely: a name that resolves differently at connect time (DNS
+    rebinding) is not caught.
+    """
+    parts = urlsplit(str(url))
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Refusing to download {url!r}: only http and https URLs are supported"
+            + (f" (got '{scheme}')." if scheme else " (no URL scheme).")
+        )
+    if _private_hosts_allowed():
+        return
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError(f"Refusing to download {url!r}: the URL has no host.")
+    refusal = (
+        f"Refusing to download {url!r}: {host} is a local or private-network address. "
+        "Set ONTARIO_DATA_ALLOW_PRIVATE_HOSTS=1 to allow it."
+    )
+    if host == "localhost" or host.endswith(".localhost"):
+        raise BlockedHostError(refusal)
+    try:
+        addresses = [str(ipaddress.ip_address(host))]
+    except ValueError:
+        port = parts.port or (443 if scheme == "https" else 80)
+        addresses = await _resolve_host(host, port)
+    for address in addresses:
+        try:
+            public = _is_public_ip(address)
+        except ValueError:
+            continue
+        if not public:
+            raise BlockedHostError(refusal)
 
 
 async def fetch_bounded(
@@ -321,24 +483,37 @@ async def fetch_bounded(
     """GET a URL, streaming the body and aborting once it exceeds max_bytes.
 
     Portal metadata controls these URLs, so a huge or malicious file must not
-    be able to exhaust process memory.
+    be able to exhaust process memory. Every URL, including each redirect
+    target, goes through check_download_url first: only http(s) to public
+    addresses is fetched, and anything else is refused with a ValueError
+    before a request is made.
     """
-    async with http_client.stream("GET", url, timeout=timeout, follow_redirects=True) as resp:
-        resp.raise_for_status()
-        declared = resp.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > max_bytes:
-            raise DownloadTooLargeError(
-                f"{url} is {int(declared) / 1e6:.0f} MB, over the {max_bytes / 1e6:.0f} MB cap "
-                f"(set ONTARIO_DATA_MAX_DOWNLOAD_MB to raise it)."
-            )
-        chunks: list[bytes] = []
-        received = 0
-        async for chunk in resp.aiter_bytes():
-            received += len(chunk)
-            if received > max_bytes:
+    current = str(url)
+    for _ in range(MAX_DOWNLOAD_REDIRECTS + 1):
+        await check_download_url(current)
+        async with http_client.stream("GET", current, timeout=timeout, follow_redirects=False) as resp:
+            if resp.is_redirect:
+                location = resp.headers.get("location")
+                if not location:
+                    raise ValueError(f"{current} redirected without a Location header.")
+                current = urljoin(str(resp.url), location)
+                continue
+            resp.raise_for_status()
+            declared = resp.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > max_bytes:
                 raise DownloadTooLargeError(
-                    f"{url} exceeded the {max_bytes / 1e6:.0f} MB cap "
+                    f"{url} is {int(declared) / 1e6:.0f} MB, over the {max_bytes / 1e6:.0f} MB cap "
                     f"(set ONTARIO_DATA_MAX_DOWNLOAD_MB to raise it)."
                 )
-            chunks.append(chunk)
-        return b"".join(chunks)
+            chunks: list[bytes] = []
+            received = 0
+            async for chunk in resp.aiter_bytes():
+                received += len(chunk)
+                if received > max_bytes:
+                    raise DownloadTooLargeError(
+                        f"{url} exceeded the {max_bytes / 1e6:.0f} MB cap "
+                        f"(set ONTARIO_DATA_MAX_DOWNLOAD_MB to raise it)."
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks)
+    raise ValueError(f"{url} redirected more than {MAX_DOWNLOAD_REDIRECTS} times.")

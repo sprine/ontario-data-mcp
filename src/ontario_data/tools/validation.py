@@ -24,6 +24,8 @@ against final output rows only.
 """
 from __future__ import annotations
 
+import asyncio
+
 from fastmcp import Context
 
 from ontario_data.server import READONLY, mcp
@@ -41,7 +43,9 @@ async def validate_result(
 
     Call this after making a data claim to verify it against the source.
     Re-executes the SQL, extracts numbers and terms from the claim, and
-    checks them against the actual data.
+    checks them against the actual data. Also reports when each cached table
+    was downloaded: a claim that matches stale or untracked data is returned
+    as UNVERIFIABLE, not PASS — refresh the data and validate again.
 
     Args:
         sql: The SQL query that produced the data backing the claim
@@ -49,7 +53,8 @@ async def validate_result(
                12,345 building permits in 2023")
     """
     cache = get_cache(ctx)
-    result = validate(sql, claim, cache)
+    # Re-runs the query, so it blocks for as long as the query does.
+    result = await asyncio.to_thread(validate, sql, claim, cache)
 
     # Format as narrative markdown
     if result.valid is True:
