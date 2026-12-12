@@ -95,6 +95,60 @@ class TestLegacyExcel:
         assert cache.query(f'SELECT sum(permits) AS n FROM "{table}"') == [{"n": 165}]
 
 
+def _xlsx(sheets: dict[str, pd.DataFrame]) -> bytes:
+    import io
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for name, frame in sheets.items():
+            frame.to_excel(writer, sheet_name=name, index=False)
+    return buf.getvalue()
+
+
+class TestMultiSheetExcel:
+    """Only the first sheet is loaded; the response must name the others."""
+
+    DATA = pd.DataFrame({"city": ["Toronto", "Ottawa"], "permits": [120, 45]})
+
+    @pytest.mark.asyncio
+    async def test_other_sheets_are_named_in_the_response(self, cache):
+        from ontario_data.tools.retrieval import download_resource
+
+        body = _xlsx({
+            "Data": self.DATA,
+            "Notes": pd.DataFrame({"note": ["Source: city records"]}),
+            "2019": self.DATA,
+        })
+        async with http_serving(body) as http:
+            ctx = make_ctx(cache, file_resource_client("XLSX"), http)
+            result = await download_resource(resource_id="ontario:res-file-1", ctx=ctx)
+
+        assert "excel_sheets" in result
+        assert "Notes" in result and "2019" in result
+        assert "Only the first sheet" in result
+        table = cache.get_table_name("res-file-1")
+        assert cache.query(f'SELECT sum(permits) AS n FROM "{table}"') == [{"n": 165}]
+
+    @pytest.mark.asyncio
+    async def test_single_sheet_workbook_adds_nothing(self, cache):
+        from ontario_data.tools.retrieval import download_resource
+
+        async with http_serving(_xlsx({"Data": self.DATA})) as http:
+            ctx = make_ctx(cache, file_resource_client("XLSX"), http)
+            result = await download_resource(resource_id="ontario:res-file-1", ctx=ctx)
+
+        assert "downloaded" in result
+        assert "excel_sheets" not in result
+
+    @pytest.mark.asyncio
+    async def test_first_sheet_is_the_one_loaded(self):
+        body = _xlsx({"Notes": pd.DataFrame({"note": ["read me"]}), "Data": self.DATA})
+        async with http_serving(body) as http:
+            df, _, _ = await _download_resource_data(file_resource_client("XLSX"), "res-file-1", http)
+        assert list(df.columns) == ["note"]
+        assert df.attrs["excel_sheets"] == {"loaded": "Notes", "skipped": ["Data"]}
+
+
 class TestCsvDownload:
     @pytest.mark.asyncio
     async def test_latin1_fallback(self):

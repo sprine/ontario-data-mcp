@@ -75,6 +75,42 @@ def _read_csv_bytes(content: bytes) -> pd.DataFrame:
         return pd.read_csv(io.BytesIO(content), encoding="latin-1")
 
 
+def _read_first_excel_sheet(content: bytes) -> pd.DataFrame:
+    """Read the first sheet of a workbook into a DataFrame.
+
+    One resource maps to one cached table, so only the first sheet is loaded.
+    The names of any other sheets travel with the frame (see
+    skipped_sheets_fields) so the response can say what was left out instead
+    of dropping it silently.
+    """
+    with pd.ExcelFile(io.BytesIO(content)) as book:
+        names = list(book.sheet_names)
+        df = book.parse(names[0]) if names else pd.DataFrame()
+    if len(names) > 1:
+        df.attrs["excel_sheets"] = {"loaded": str(names[0]), "skipped": [str(n) for n in names[1:]]}
+    return df
+
+
+def skipped_sheets_fields(df: pd.DataFrame) -> dict[str, Any]:
+    """md_response fields naming the workbook sheets that were not loaded.
+
+    Empty unless the download was a workbook with more than one sheet.
+    """
+    info = df.attrs.get("excel_sheets")
+    if not info:
+        return {}
+    return {
+        "excel_sheets": {
+            "loaded": info["loaded"],
+            "not_loaded": info["skipped"],
+            "note": (
+                "Only the first sheet of this workbook was loaded. If the data "
+                "you need is on another sheet, it is not in this table."
+            ),
+        }
+    }
+
+
 _TABULAR_FORMATS = frozenset({"CSV", "TXT", "XLS", "XLSX", "JSON", "GEOJSON"})
 
 
@@ -83,7 +119,7 @@ def _parse_tabular_bytes(content: bytes, fmt: str) -> pd.DataFrame:
     if fmt in ("CSV", "TXT"):
         return _read_csv_bytes(content)
     if fmt in ("XLS", "XLSX"):
-        return pd.read_excel(io.BytesIO(content))
+        return _read_first_excel_sheet(content)
     if fmt == "JSON":
         return pd.read_json(io.BytesIO(content))
     if fmt == "GEOJSON":
@@ -225,7 +261,9 @@ async def download_resource(
 ) -> str:
     """Download a dataset resource and cache it locally in DuckDB for fast querying.
 
-    Supports CSV, XLSX, JSON, and datastore-active resources.
+    Supports CSV, XLSX, JSON, and datastore-active resources. Only the first
+    sheet of an Excel workbook is loaded; the response names any other sheets
+    under excel_sheets.
     If already cached, returns staleness info so you can decide whether to refresh.
     Writes only to the local cache; nothing changes on the portal.
     Text columns whose values are all numeric are cast to DOUBLE. A column that
@@ -312,6 +350,7 @@ async def download_resource(
         dtypes={col: str(dtype) for col, dtype in df.dtypes.items()},
         hint=f"Use query_cached tool with SQL like: SELECT * FROM {quote_identifier(table_name)} LIMIT 10",
         **_type_conversion_fields(type_notes),
+        **skipped_sheets_fields(df),
     )
 
 
