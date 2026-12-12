@@ -229,6 +229,10 @@ async def load_geodata(
     spatial_query works; the response reports the original CRS, and warns when
     the source declares none.
 
+    Writes only to the local cache; nothing changes on the portal. The tool is
+    annotated read-only on purpose (see the README), although force_refresh
+    replaces this resource's own cached geo_ table.
+
     Args:
         resource_id: Prefixed resource ID (e.g. "toronto:abc123") or bare ID
         force_refresh: Re-download even if cached

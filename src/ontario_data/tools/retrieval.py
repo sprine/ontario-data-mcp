@@ -21,8 +21,11 @@ statement so the model can query immediately without a cache_info call.
 
 Why separate cache tools instead of one "cache" tool with a mode parameter?
 
-- ``download_resource`` — READONLY (annotated as such per MCP spec). Populates
-  the cache but makes no remote mutations. Cannot be merged with destructive ops.
+- ``download_resource`` — annotated READONLY although it writes the local
+  cache. Deliberate: it makes no remote mutations, never replaces a table that
+  is already cached, and the cache is this server's own, so clients that
+  auto-approve read-only tools can download without a prompt each time.
+  Cannot be merged with destructive ops.
 - ``cache_info`` — zero-argument listing of what's cached. Different access
   pattern from ``cache_manage`` (which requires action + optional resource_id).
 - ``cache_manage`` — DESTRUCTIVE (annotated). Kept separate from READONLY tools
@@ -224,6 +227,7 @@ async def download_resource(
 
     Supports CSV, XLSX, JSON, and datastore-active resources.
     If already cached, returns staleness info so you can decide whether to refresh.
+    Writes only to the local cache; nothing changes on the portal.
     Text columns whose values are all numeric are cast to DOUBLE. A column that
     also holds markers such as "<5" or "n/a", or codes with leading zeros, stays
     text so nothing is lost; the response lists every such decision under

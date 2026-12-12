@@ -82,7 +82,7 @@ To auto-approve all tool calls (no confirmation prompts), add to your Claude Cod
 }
 ```
 
-Tools are annotated as read-only or destructive per the MCP spec. Download tools populate the local cache but are read-only (no remote mutations). Destructive tools (`cache_manage`, `refresh_cache`) only modify local cached data.
+Tools are annotated as read-only or destructive per the MCP spec. The download tools (`download_resource`, `load_geodata`) are annotated read-only even though they write to the local DuckDB cache: they change nothing on the portals, `download_resource` never replaces a table that is already cached, and the cache belongs to this server alone. This is deliberate, so clients that auto-approve read-only tools don't ask before every download. `load_geodata(force_refresh=True)` does replace its own cached `geo_` table. Destructive tools (`cache_manage`, `refresh_cache`) only modify local cached data.
 
 <details>
   <summary>With VS Code</summary>
