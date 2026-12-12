@@ -233,6 +233,7 @@ Context-aware guided workflow prompts:
 | `ONTARIO_DATA_CACHE_DIR` | `~/.cache/ontario-data` | DuckDB storage + log file location |
 | `ONTARIO_DATA_TIMEOUT` | `30` | HTTP timeout in seconds |
 | `ONTARIO_DATA_RATE_LIMIT` | `10` | Max CKAN requests per second |
+| `ONTARIO_DATA_ALLOW_PRIVATE_HOSTS` | unset | Set to `1` to allow downloads from localhost and private-network addresses (refused by default) |
 
 ## Development
 

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import re
+import socket
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -18,6 +20,7 @@ if TYPE_CHECKING:
 
 # Re-export for consumers
 __all__ = [
+    "BlockedHostError",
     "DatastoreNotAvailableError",
     "DownloadTooLargeError",
     "FiltersNotSupportedError",
@@ -25,6 +28,7 @@ __all__ = [
     "ResourceNotCachedError",
     "SpatialExtensionError",
     "arcgis_guard",
+    "check_download_url",
     "fan_out",
     "fetch_bounded",
     "get_cache",
@@ -388,39 +392,128 @@ class DownloadTooLargeError(Exception):
 MAX_DOWNLOAD_BYTES = int(float(os.environ.get("ONTARIO_DATA_MAX_DOWNLOAD_MB", "500")) * 1024 * 1024)
 
 
+class BlockedHostError(ValueError):
+    """Raised when a download URL points at a local or private-network address."""
+
+
+# Downloads may follow at most this many redirects (httpx's own default is 20).
+MAX_DOWNLOAD_REDIRECTS = 10
+
+# Lookups slower than this are left to the HTTP client, which fails on its own
+# if the name really cannot be resolved.
+_RESOLVE_TIMEOUT_S = 5.0
+
+
+def _private_hosts_allowed() -> bool:
+    """ONTARIO_DATA_ALLOW_PRIVATE_HOSTS=1 lifts the block, e.g. for a portal
+    mirror on the local network. Read on every call so tests can toggle it."""
+    return os.environ.get("ONTARIO_DATA_ALLOW_PRIVATE_HOSTS", "").strip().lower() in ("1", "true", "yes")
+
+
+def _is_public_ip(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%", 1)[0])  # drop an IPv6 zone id
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+async def _resolve_host(host: str, port: int) -> list[str]:
+    """Addresses a host name resolves to, or [] when the lookup fails.
+
+    Tests replace this (see conftest.py) so the suite never touches DNS.
+    """
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await asyncio.wait_for(
+            loop.getaddrinfo(host, port, type=socket.SOCK_STREAM), _RESOLVE_TIMEOUT_S,
+        )
+    except (OSError, asyncio.TimeoutError):
+        return []
+    return [info[4][0] for info in infos]
+
+
+async def check_download_url(url: str) -> None:
+    """Refuse a download URL that is not http(s) or points at a local or
+    private-network address.
+
+    Portal metadata controls these URLs. Public hosts are all allowed, since
+    portals legitimately link to third-party sites, but a resource URL (or a
+    redirect) aimed at localhost, the private ranges, link-local addresses
+    such as the cloud metadata service, or any other non-public address is
+    refused. Host names are resolved first; when a lookup fails the request
+    is left to the HTTP client. This narrows the risk rather than closing it
+    completely: a name that resolves differently at connect time (DNS
+    rebinding) is not caught.
+    """
+    parts = urlsplit(str(url))
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(
+            f"Refusing to download {url!r}: only http and https URLs are supported"
+            + (f" (got '{scheme}')." if scheme else " (no URL scheme).")
+        )
+    if _private_hosts_allowed():
+        return
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError(f"Refusing to download {url!r}: the URL has no host.")
+    refusal = (
+        f"Refusing to download {url!r}: {host} is a local or private-network address. "
+        "Set ONTARIO_DATA_ALLOW_PRIVATE_HOSTS=1 to allow it."
+    )
+    if host == "localhost" or host.endswith(".localhost"):
+        raise BlockedHostError(refusal)
+    try:
+        addresses = [str(ipaddress.ip_address(host))]
+    except ValueError:
+        port = parts.port or (443 if scheme == "https" else 80)
+        addresses = await _resolve_host(host, port)
+    for address in addresses:
+        try:
+            public = _is_public_ip(address)
+        except ValueError:
+            continue
+        if not public:
+            raise BlockedHostError(refusal)
+
+
 async def fetch_bounded(
     http_client, url: str, *, timeout: float = 120.0, max_bytes: int = MAX_DOWNLOAD_BYTES
 ) -> bytes:
     """GET a URL, streaming the body and aborting once it exceeds max_bytes.
 
     Portal metadata controls these URLs, so a huge or malicious file must not
-    be able to exhaust process memory. For the same reason only http(s) URLs
-    are fetched: a resource whose URL is file://, ftp:// or anything else is
-    refused with a ValueError before any request is made. Hosts are not
-    restricted — portals legitimately link to third-party hosts.
+    be able to exhaust process memory. Every URL, including each redirect
+    target, goes through check_download_url first: only http(s) to public
+    addresses is fetched, and anything else is refused with a ValueError
+    before a request is made.
     """
-    scheme = urlsplit(str(url)).scheme.lower()
-    if scheme not in ("http", "https"):
-        raise ValueError(
-            f"Refusing to download {url!r}: only http and https URLs are supported"
-            + (f" (got '{scheme}')." if scheme else " (no URL scheme).")
-        )
-    async with http_client.stream("GET", url, timeout=timeout, follow_redirects=True) as resp:
-        resp.raise_for_status()
-        declared = resp.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > max_bytes:
-            raise DownloadTooLargeError(
-                f"{url} is {int(declared) / 1e6:.0f} MB, over the {max_bytes / 1e6:.0f} MB cap "
-                f"(set ONTARIO_DATA_MAX_DOWNLOAD_MB to raise it)."
-            )
-        chunks: list[bytes] = []
-        received = 0
-        async for chunk in resp.aiter_bytes():
-            received += len(chunk)
-            if received > max_bytes:
+    current = str(url)
+    for _ in range(MAX_DOWNLOAD_REDIRECTS + 1):
+        await check_download_url(current)
+        async with http_client.stream("GET", current, timeout=timeout, follow_redirects=False) as resp:
+            if resp.is_redirect:
+                location = resp.headers.get("location")
+                if not location:
+                    raise ValueError(f"{current} redirected without a Location header.")
+                current = urljoin(str(resp.url), location)
+                continue
+            resp.raise_for_status()
+            declared = resp.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > max_bytes:
                 raise DownloadTooLargeError(
-                    f"{url} exceeded the {max_bytes / 1e6:.0f} MB cap "
+                    f"{url} is {int(declared) / 1e6:.0f} MB, over the {max_bytes / 1e6:.0f} MB cap "
                     f"(set ONTARIO_DATA_MAX_DOWNLOAD_MB to raise it)."
                 )
-            chunks.append(chunk)
-        return b"".join(chunks)
+            chunks: list[bytes] = []
+            received = 0
+            async for chunk in resp.aiter_bytes():
+                received += len(chunk)
+                if received > max_bytes:
+                    raise DownloadTooLargeError(
+                        f"{url} exceeded the {max_bytes / 1e6:.0f} MB cap "
+                        f"(set ONTARIO_DATA_MAX_DOWNLOAD_MB to raise it)."
+                    )
+                chunks.append(chunk)
+            return b"".join(chunks)
+    raise ValueError(f"{url} redirected more than {MAX_DOWNLOAD_REDIRECTS} times.")

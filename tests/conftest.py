@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 import duckdb
 import pytest
 
+from ontario_data import utils
 from ontario_data.cache import CacheManager
 from ontario_data.portals import PORTALS
 
@@ -43,6 +44,24 @@ def no_extension_downloads(monkeypatch):
         raise duckdb.IOException(f"extension downloads are disabled in tests ({name})")
 
     monkeypatch.setattr(CacheManager, "_install_extension", staticmethod(_refuse))
+
+
+@pytest.fixture(autouse=True)
+def no_dns_lookups(request, monkeypatch):
+    """Never resolve host names during tests.
+
+    fetch_bounded checks where a download URL resolves to; offline that
+    lookup only costs time. An empty answer means "unknown", which leaves the
+    request to the (mock) transport. Tests of the host check patch
+    _resolve_host themselves. Live tests keep real lookups.
+    """
+    if request.node.get_closest_marker("live"):
+        return
+
+    async def _unknown(host, port):
+        return []
+
+    monkeypatch.setattr(utils, "_resolve_host", _unknown)
 
 
 @pytest.fixture(autouse=True)
