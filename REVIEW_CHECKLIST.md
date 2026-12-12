@@ -173,16 +173,18 @@ Say plainly in the commit message that the behaviour was not confirmed live.
 - [x] done (382a6d3) — **D1 — CHANGELOG.** Add an "Unreleased" section summarising the above.
   No version bump.
 
-## Deferred — needs an owner decision
+## Owner decisions (Dec 12)
 
-- [-] **I2 — `download_resource`/`load_geodata` are annotated read-only but
-  write the local cache.** The module docstring records this as a deliberate
-  choice (auto-approval in clients); changing it alters user-facing approval
-  behaviour.
-- [-] **Metadata cache keyed without the portal.** Needs a schema migration;
-  collision risk is low.
-- [-] **Only the first Excel sheet is read.** Needs a design for table naming
-  per sheet.
-- [-] **Host allow-listing for downloads.** See S4.
+- [x] decided: keep (477b993) — **I2 — `download_resource`/`load_geodata` are annotated
+  read-only but write the local cache.** Kept read-only so clients that
+  auto-approve read-only tools don't prompt on every download; the README and
+  docstrings now say so.
+- [x] done (0dac299) — **Metadata cache keyed without the portal.** Dataset
+  metadata is keyed by (portal, dataset_id); old caches are dropped on start.
+- [x] done (0ce9a17) — **Only the first Excel sheet is read.** Still the first
+  sheet only; the response names the sheets that were not loaded.
+- [x] done (88ccee6) — **Host allow-listing for downloads.** No allow-list;
+  local and private-network addresses are refused, redirects included, with
+  `ONTARIO_DATA_ALLOW_PRIVATE_HOSTS=1` as the escape hatch.
 
 ALL PHASES COMPLETE

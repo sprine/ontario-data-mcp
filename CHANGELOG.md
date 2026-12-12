@@ -18,6 +18,12 @@ carry new fields or wording, listed under "Changed".
 - **Numeric columns:** tables cached earlier keep the column types they were
   given then, including values lost to the old auto-cast; refresh to re-apply
   the stricter rules.
+- **Dataset metadata cache:** on first start the cached dataset metadata is
+  cleared once, because it is now keyed by portal. It holds copies of portal
+  metadata that are re-fetched on demand; downloaded tables are not touched.
+- **Private-network downloads:** resources hosted on localhost or a private
+  network are now refused. Set `ONTARIO_DATA_ALLOW_PRIVATE_HOSTS=1` if you
+  rely on one, such as a local portal mirror.
 
 ### Security
 - `query_cached` SQL validation rewritten on DuckDB's own tokenizer and
@@ -29,7 +35,9 @@ carry new fields or wording, listed under "Changed".
   quotes the name; identifiers are quoted through one shared helper everywhere
 - `load_geodata` refuses zip archives that would extract to more than 4× the
   download cap or hold more than 1,000 members
-- Downloads are limited to `http` and `https` URLs
+- Downloads are limited to `http` and `https` URLs, and to public addresses:
+  a resource URL or redirect pointing at localhost, a private range or a
+  link-local address (such as a cloud metadata service) is refused
 - The row count for truncated `query_cached` results runs in the sandboxed
   connection with the query timeout (it ran unsandboxed and untimed)
 
@@ -84,6 +92,8 @@ carry new fields or wording, listed under "Changed".
 - `list_organizations`, `list_topics` and `list_geo_datasets` name the
   portals they had to skip
 - `cache list --json` prints `[]` for an empty cache
+- Dataset metadata is cached per portal, so two portals that use the same
+  dataset slug no longer serve each other's metadata
 - Query warnings, provenance and validation also recognise `JOIN`ed tables
   and unquoted `ds_`/`geo_` names, and ignore CTE names
 - Server shutdown closes portal and HTTP clients even after an error
@@ -99,6 +109,9 @@ carry new fields or wording, listed under "Changed".
   status `downloaded_truncated`; `refresh_cache` rows use the same columns
   for successes and errors
 - `load_geodata` adds `original_crs`
+- `download_resource` names the sheets of a multi-sheet Excel workbook that
+  were not loaded (`excel_sheets`); only the first sheet becomes the table
+- Downloads follow at most 10 redirects (was 20)
 - Truncated `query_cached` results say "of at least N rows" when the exact
   total could not be counted in time
 - DuckDB queries, file parsing and `validate_result` run in worker threads,
@@ -114,9 +127,12 @@ carry new fields or wording, listed under "Changed".
 - CI: ruff and pytest on Python 3.10–3.13 for every push and pull request
 - ruff configuration and dev dependency; the tree is lint-clean
 - Python 3.13 classifier
+- `ONTARIO_DATA_ALLOW_PRIVATE_HOSTS` setting
+- README explains why `download_resource` and `load_geodata` stay annotated
+  read-only although they write the local cache
 
 ### Tests
-- Offline suite grew from 271 to 683 tests and runs in under 30 seconds
+- Offline suite grew from 271 to 707 tests and runs in under 30 seconds
   (previously over two minutes, with three failures when offline)
 
 ## [0.2.2] - 2026-03-19
