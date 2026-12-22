@@ -11,7 +11,7 @@ import pytest
 
 from ontario_data.cache import CacheManager
 from ontario_data.portals import PORTALS
-from ontario_data.tools.retrieval import _download_resource_data
+from ontario_data.tools.retrieval import _download_arcgis_resource_data, _download_resource_data
 
 # A legacy Excel 97-2003 workbook (one sheet: city/permits, two rows), written
 # once with xlwt and stored zlib-compressed. xlwt is not a dependency.
@@ -245,3 +245,45 @@ class TestTruncatedDownloads:
         assert truncation_warning(df) is None
         df.attrs["truncated"] = {"rows": 2, "total": 2}
         assert "only 2 rows were retrieved" in truncation_warning(df)
+
+class TestArcgisDownload:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("portal, resource_id, dataset_id", [
+        ("ottawa", "abc123_0", "abc123_0"),
+        ("kitchener", "abc123_0", "abc123_0"),
+        ("waterloo", "abc123", "abc123_0"),
+        ("region-waterloo", "abc123_0", "abc123_2"),
+    ])
+    async def test_no_csv_links_to_resolved_dataset(self, portal, resource_id, dataset_id):
+        client = AsyncMock()
+        client.base_url = PORTALS[portal].base_url
+        client.package_show.return_value = {"id": dataset_id}
+        client.get_download_url.return_value = None
+        http = MagicMock()
+
+        with pytest.raises(ValueError, match="No CSV download available") as exc:
+            await _download_arcgis_resource_data(client, resource_id, http)
+
+        assert f"{client.base_url}/datasets/{dataset_id}/explore" in str(exc.value)
+        client.get_download_url.assert_awaited_once_with(resource_id, fmt="csv")
+        assert not http.mock_calls
+
+    @pytest.mark.asyncio
+    async def test_csv_download_unchanged(self):
+        client = AsyncMock()
+        client.base_url = PORTALS["ottawa"].base_url
+        dataset = {"id": "abc123_0", "name": "permits"}
+        client.package_show.return_value = dataset
+        csv_url = "https://example.com/permits.csv"
+        client.get_download_url.return_value = csv_url
+
+        async with http_serving(b"city,permits\nOttawa,45\n") as http:
+            df, resource, returned_dataset = await _download_arcgis_resource_data(client, "abc123_0", http)
+
+        assert df.to_dict("records") == [{"city": "Ottawa", "permits": 45}]
+        assert resource == {
+            "id": "abc123_0", "package_id": "abc123_0", "format": "CSV",
+            "url": csv_url, "datastore_active": False,
+        }
+        assert returned_dataset == dataset
+        client.get_download_url.assert_awaited_once_with("abc123_0", fmt="csv")
