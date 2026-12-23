@@ -42,6 +42,7 @@ import io
 import logging
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import pandas as pd
@@ -213,9 +214,11 @@ async def _download_arcgis_resource_data(
         }
         return df, resource_meta, dataset
 
+    # package_show may resolve the requested ID to a different layer.
+    dataset_id = quote(dataset.get("id") or resource_id, safe="")
     raise ValueError(
         f"No CSV download available for dataset '{resource_id}'. "
-        f"Try a different dataset or check the portal directly at {client.base_url}."
+        f"Open the dataset on its portal: {client.base_url}/datasets/{dataset_id}/explore"
     )
 
 
